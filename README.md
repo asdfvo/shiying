@@ -1,0 +1,156 @@
+# 拾影 · ShiYing
+
+> 拾起每一段值得收藏的画面 —— 一个界面精致、开箱即用的 B 站视频下载器（本地 Web 图形界面 + 命令行双模式）。
+
+![界面预览](docs/screenshot-ui.png)
+
+## 特性
+
+- **东方雅致界面** —— 宣纸底、松烟墨、朱砂印的视觉设计，单文件前端零依赖；本地服务 + Chrome 独立窗口，没有地址栏，像原生应用。
+- **单 P / 多 P 全支持** —— 自动列出分 P 标题与时长，支持单选、多选（`1,3`）、区间（`2-5`）或全部。
+- **实时下载进度** —— 百分比、速度、剩余时间一目了然；任务状态涵盖排队中、下载中、合并中、已完成、已跳过、失败。
+- **防重复下载** —— 同名文件已存在会自动跳过，不重复占用空间。
+- **画质可控** —— 默认取 1080P H.264（兼容性最好）；放入登录 Cookie 后可解锁「最高画质」选项（能否取到 4K / 高帧率取决于账号权限与平台策略）。
+- **双模式** —— 图形界面之外，保留完整的命令行版 `bili_dl.py`。
+- **定制应用图标** —— 朱砂印章「拾」字图标，多尺寸自适应，附带可复现的生成脚本。
+
+## 环境要求
+
+| 依赖 | 说明 |
+| --- | --- |
+| Windows 10 / 11 | 随附的 `.bat` 启动脚本为 Windows 编写；核心代码跨平台，可手动运行 `python server.py` |
+| Python 3.10+ | 开发与测试环境为 3.14 |
+| [yt-dlp](https://github.com/yt-dlp/yt-dlp) | 通过 `pip install -r requirements.txt` 安装 |
+| ffmpeg | 合并音视频流必需，安装方式见下 |
+
+### 安装 ffmpeg（任选其一）
+
+1. 使用包管理器：`winget install Gyan.FFmpeg`（或 `scoop install ffmpeg` / `choco install ffmpeg`）
+2. 下载官方构建，解压后把 `ffmpeg.exe` 所在目录加入 `PATH`
+3. 把 `ffmpeg.exe` 放进项目下的 `ffmpeg\` 目录
+4. 设置环境变量 `BILI_FFMPEG_DIR` 指向 ffmpeg 所在目录
+
+程序会按「`BILI_FFMPEG_DIR` → `PATH` → 项目 `ffmpeg\` 目录 → Python 解释器同级 `ffmpeg\` 目录」的顺序自动探测，找不到时交由 yt-dlp 自行从 `PATH` 查找。
+
+## 快速开始
+
+```bash
+git clone https://github.com/asdfvo/shiying.git
+cd shiying
+pip install -r requirements.txt
+```
+
+**图形界面**：双击 `bili-gui.bat`，或执行 `python server.py`，然后访问 <http://127.0.0.1:8737>。启动器会自动挑选一个装了 `yt-dlp` 的 Python 解释器，也可以用环境变量 `BILI_PYTHON` 手动指定 `pythonw.exe` 的完整路径。
+
+## 使用说明
+
+1. 粘贴视频链接，回车或点击「解析」；
+2. 多 P 视频会列出分 P 清单，点击卡片选择需要的分 P；
+3. 选择画质（`1080P · 标准` / `最高画质 · 需登录`），点击「开始下载」；
+4. 右侧队列实时显示进度、速度与剩余时间，完成后可直接「打开目录」。
+
+| 任务状态 | 含义 |
+| --- | --- |
+| 排队中 | 等待前面的任务完成（下载队列串行执行） |
+| 下载中 | 正在拉取视频 / 音频流，显示百分比、速度、剩余时间 |
+| 合并中 | 使用 ffmpeg 合并音视频流 |
+| 已完成 | 下载成功，可查看文件名与体积 |
+| 已跳过 | 同名文件已存在，未重复下载 |
+| 失败 | 显示具体错误原因（如 404、网络错误等） |
+
+## 命令行版
+
+```bash
+python bili_dl.py "https://www.bilibili.com/video/BVxxxxxxxxxx"
+python bili_dl.py --dir "D:\Videos" --cookies cookies.txt "https://www.bilibili.com/video/BVxxxxxxxxxx"
+```
+
+| 选项 | 说明 |
+| --- | --- |
+| `--4k` | 尝试获取最高画质（4K / 高帧率），需要有效的会员 Cookies |
+| `--dir <目录>` | 指定下载目录（默认系统桌面） |
+| `--cookies <文件>` | 指定 Cookies 文件（默认自动查找项目根目录的 `cookies.txt`） |
+| `--proxy <地址>` | 走指定代理，例如 `http://127.0.0.1:7890`（默认直连，忽略系统代理环境变量） |
+
+Windows 下也可直接双击 `bili-dl.bat`，随后粘贴链接交互使用。
+
+## 关于 Cookies 与画质
+
+- 匿名请求通常只能拿到 1080P H.264 档位；更高档位（4K、高帧率、HDR 等）受平台会员策略限制。
+- 将浏览器导出的 **Netscape 格式** Cookies 保存为项目根目录的 `cookies.txt`，程序会自动识别并启用「最高画质」选项。
+- 能否获取某个档位取决于账号本身权限与平台策略，本项目不做任何绕过或破解。
+- `cookies.txt` 已列入 `.gitignore`，不会被提交到仓库。
+
+## 自定义图标
+
+图标源码位于 `icon_src/`，修改配色、字体或字号后执行：
+
+```bash
+pip install pillow
+python icon_src/build_final.py
+```
+
+脚本会通过无头 Chrome 将 SVG 渲染为多尺寸 PNG 并组装为 `app.ico`，同时更新 `web/icon.svg`、`web/favicon.ico` 与 `docs/icon-preview.png`。如 Chrome 不在默认路径，可设置环境变量 `CHROME_PATH`。
+
+![图标设计](docs/icon-preview.png)
+
+## 项目结构
+
+```
+.
+├── server.py            # 本地 Web 服务：静态页面 + JSON API + 下载任务队列
+├── bili_dl.py           # 核心模块：yt-dlp 封装、解析、分 P 选择、命名、桌面路径（CLI 版）
+├── bili-gui.bat         # 图形界面启动器（自动探测 Python，GBK + CRLF）
+├── bili-dl.bat          # 命令行版启动器
+├── app.ico              # 多尺寸应用图标（9 档）
+├── web/
+│   ├── index.html       # 单文件前端（零第三方依赖）
+│   ├── icon.svg         # 矢量图标
+│   └── favicon.ico      # 浏览器标签页图标
+├── icon_src/            # 图标生成脚本（SVG → PNG → ICO）
+├── docs/                # README 展示图
+├── requirements.txt     # Python 依赖
+├── .gitignore
+└── LICENSE
+```
+
+## 接口一览
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/` | 图形界面页面 |
+| GET | `/api/state` | 所有任务状态、下载目录、Cookies 状态 |
+| POST | `/api/parse` | 解析视频信息（标题、UP 主、分 P 列表） |
+| POST | `/api/jobs` | 创建下载任务 |
+| POST | `/api/open` | 在资源管理器中打开下载目录 |
+| POST | `/api/clear` | 清除已完成 / 已跳过 / 失败的任务卡片 |
+| POST | `/api/exit` | 退出后台服务 |
+| GET | `/icon.svg`、`/favicon.ico` | 图标资源 |
+
+服务只监听 `127.0.0.1:8737`，不对外网开放。
+
+## 实现要点
+
+- **零重依赖**：服务端仅使用 Python 标准库（`http.server`、`threading`、`queue`），唯一第三方依赖是 `yt-dlp`。
+- **进度解析**：通过 yt-dlp 的 `--progress-template` 输出带自定义前缀的进度行，服务端逐行解析百分比、速度与剩余时间。
+- **串行任务队列**：单工作线程依次执行下载任务，避免并发写入同一目录互相干扰。
+- **单实例保护**：Windows 下关闭 `SO_REUSEADDR` 并启用 `SO_EXCLUSIVEADDRUSE` 独占端口，重复启动只会打开新窗口，不会起第二个服务。
+- **防闪烁前端**：页面每 600ms 轮询状态，按任务 id 复用 DOM 节点，进度条平滑更新不闪跳。
+- **可迁移路径**：不硬编码任何本机路径；Python 解释器、ffmpeg 与图标资源均由脚本自动探测或环境变量覆盖。
+
+## 已知限制
+
+- 仅随附 Windows 启动脚本；其他平台可手动运行 `python server.py`。
+- 播放列表、番剧等复杂形态未做专门适配，行为取决于 yt-dlp 本身。
+- 平台接口变动可能导致解析失败，通常执行 `pip install -U yt-dlp` 即可恢复。
+
+## 免责声明
+
+- 本项目仅用于个人学习、技术研究与备份你本人有权保存的内容。
+- 请遵守哔哩哔哩用户协议、相关法律法规及著作权规定，切勿下载、传播侵权内容或用于商业用途。
+- 本项目不提供任何服务器，不绕过平台付费墙或 DRM，也不内置任何账号凭据；画质与访问权限完全取决于账号自身权限与平台规则。
+- 本项目与哔哩哔哩（bilibili）官方无关。
+
+## License
+
+[MIT](LICENSE) © 2026 asdfvo

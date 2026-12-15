@@ -1,0 +1,545 @@
+# -*- coding: utf-8 -*-
+"""
+拾影 · B站视频下载器 —— 本地服务端
+=====================================
+
+它是什么：
+    一个只监听本机 127.0.0.1:8737 的小 HTTP 服务，给前端网页提供 JSON 接口，
+    同时负责把 yt-dlp 的下载任务排成队列跑完。
+
+为什么不直接用 Python 的 GUI 库：
+    要做出"高级"的观感，HTML/CSS 的表现力远好于 tkinter；
+    而且浏览器可以用 --app 模式打开成独立窗口（没有地址栏/标签页），
+    看起来就是一个原生应用。
+
+接口一览：
+    GET  /               前端页面
+    GET  /api/state      当前所有任务 + 下载目录 + cookies 状态
+    POST /api/parse      解析链接（标题、UP主、分P清单）
+    POST /api/jobs       创建下载任务（一个分P = 一个任务）
+    POST /api/open       打开下载目录（资源管理器）
+    POST /api/clear      清除已结束的任务
+    POST /api/exit       退出服务
+
+任务状态机：
+    queued -> downloading -> merging -> done
+                                    -> skipped（文件已存在，未产生新文件）
+                                    -> error
+"""
+
+import http.server
+import json
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from urllib.parse import urlparse
+
+# ------------------------------------------------------------
+# 让服务端能直接 import 之前的命令行版主程序，复用探测/命名/桌面路径等逻辑
+# ------------------------------------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+import bili_dl as core  # noqa: E402
+
+HOST = "127.0.0.1"
+PORT = 8737
+WEB_INDEX = os.path.join(BASE_DIR, "web", "index.html")
+# 图标：icon.svg 给页面顶栏和浏览器标签用；app.ico 是多尺寸 ico（网页 /favicon.ico 也用它）
+WEB_ICON = os.path.join(BASE_DIR, "web", "icon.svg")
+APP_ICON = os.path.join(BASE_DIR, "app.ico")
+COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
+# 下载目录默认是桌面；环境变量 BILI_OUTDIR 只是为了自动化测试时把文件引到临时目录
+OUTDIR = os.environ.get("BILI_OUTDIR") or core.desktop_dir()
+
+# ------------------------------------------------------------
+# 任务存储（内存里，进程退出即清空）
+# ------------------------------------------------------------
+JOBS = {}          # job_id -> dict
+JOB_ORDER = []     # 按创建顺序记住 id，前端就按这个顺序显示
+LOCK = threading.Lock()
+TASK_QUEUE = queue.Queue()   # 下载任务排队，由单个工作线程串行执行
+
+# 进度行前缀，配合 yt-dlp 的 --progress-template 使用
+PROGRESS_PREFIX = "@P@"
+
+
+def cookies_ready():
+    """是否放了 cookies.txt（有它才能取会员画质）。"""
+    return os.path.isfile(COOKIES_FILE)
+
+
+def job_public(job):
+    """给前端看的任务字段（去掉内部字段，补上易读的大小）。"""
+    return {
+        "id": job["id"],
+        "url": job["url"],
+        "title": job["title"],
+        "items": job["items"],
+        "status": job["status"],
+        "progress": round(job["progress"], 1),
+        "speed": job["speed"],
+        "eta": job["eta"],
+        "phase": job["phase"],
+        "filename": job["filename"],
+        "size": job["size"],
+        "size_text": core.human_size(job["size"]) if job["size"] else "",
+        "error": job["error"],
+        "created": job["created"],
+    }
+
+
+def update_job(jid, **fields):
+    """线程安全地改任务字段。"""
+    with LOCK:
+        job = JOBS.get(jid)
+        if job is None:
+            return
+        job.update(fields)
+
+
+# ------------------------------------------------------------
+# 一、解析链接
+# ------------------------------------------------------------
+
+def api_parse(payload):
+    """POST /api/parse：探测视频信息，返回给前端渲染解析卡片。"""
+    url = (payload.get("url") or "").strip().strip('"').strip("'")
+    if not url:
+        return {"ok": False, "error": "先粘贴一个 B 站链接"}
+    if not re.search(r"(bilibili\.com|b23\.tv|bili2233\.cn)", url, re.I):
+        return {"ok": False, "error": "这看起来不是 B 站链接"}
+
+    info = core.probe(url)
+    if "__error__" in info:
+        return {"ok": False, "error": core.extract_error(info["__error__"])}
+
+    # 多P视频补全分P标题（数量少时才会深挖，见 bili_dl.enrich_playlist）
+    info = core.enrich_playlist(info, url)
+
+    main_title = info.get("title") or "（无标题）"
+    entries = info.get("entries") or []
+    parts = []
+    if len(entries) > 1:
+        for idx, entry in enumerate(entries, start=1):
+            entry = entry or {}
+            parts.append({
+                "index": idx,
+                "title": core.short_part_title(entry.get("title"), main_title) or f"第{idx}P",
+                "duration": core.fmt_duration(entry.get("duration")) if entry.get("duration") else "",
+            })
+
+    return {
+        "ok": True,
+        "data": {
+            "url": url,
+            "title": main_title,
+            "uploader": info.get("uploader") or info.get("channel") or "未知UP主",
+            "duration": core.fmt_duration(info.get("duration")) if info.get("duration") else "",
+            "is_playlist": len(parts) > 1,
+            "parts": parts,
+            "cookies": cookies_ready(),
+        },
+    }
+
+
+# ------------------------------------------------------------
+# 二、下载任务
+# ------------------------------------------------------------
+
+def api_create_job(payload):
+    """POST /api/jobs：创建一个下载任务并扔进队列。"""
+    url = (payload.get("url") or "").strip()
+    if not url:
+        return {"ok": False, "error": "缺少链接"}
+
+    items = payload.get("items")           # 例如 "2"（分P序号），单P视频传 None
+    title = payload.get("title") or "视频"
+    best = bool(payload.get("best"))
+
+    jid = uuid.uuid4().hex[:10]
+    job = {
+        "id": jid,
+        "url": url,
+        "items": str(items) if items not in (None, "") else "",
+        "title": title,
+        "best": best,
+        "status": "queued",     # queued / downloading / merging / done / skipped / error
+        "progress": 0.0,
+        "speed": "",
+        "eta": "",
+        "phase": "排队中",
+        "filename": "",
+        "size": 0,
+        "error": "",
+        "created": time.time(),
+    }
+    with LOCK:
+        JOBS[jid] = job
+        JOB_ORDER.append(jid)
+    TASK_QUEUE.put(jid)
+    return {"ok": True, "id": jid}
+
+
+def build_job_cmd(job):
+    """
+    给单个分P拼 yt-dlp 命令。
+
+    和命令行版的主要区别：
+      --progress-template 让 yt-dlp 用我们指定的格式输出进度（@P@ 开头），
+      前端轮询时就能直接拿到 百分比 / 速度 / 剩余时间，而不必去啃它的进度条文本。
+    """
+    if job["best"]:
+        fmt = "bestvideo+bestaudio/best"
+    else:
+        # 免费档最优：1080P 以内的 H.264（Windows 播放器兼容性最好）
+        fmt = (
+            "bestvideo[height<=1080][vcodec^=avc1]+bestaudio"
+            "/best[height<=1080]"
+            "/bestvideo+bestaudio/best"
+        )
+
+    cmd = core.base_cmd() + [
+        "--newline",
+        "--progress-template",
+        "download:" + PROGRESS_PREFIX
+        + "%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+        "-f", fmt,
+        "--merge-output-format", "mp4",
+        "--windows-filenames",
+        "--no-overwrites",
+        "-o", os.path.join(OUTDIR, "%(title)s.%(ext)s"),
+    ]
+    # 只有探测到 ffmpeg 目录才传 --ffmpeg-location；否则让 yt-dlp 自己从 PATH 找
+    if core.FFMPEG_DIR:
+        cmd += ["--ffmpeg-location", core.FFMPEG_DIR]
+    if job["items"]:
+        cmd += ["--playlist-items", job["items"]]
+    if cookies_ready():
+        cmd += ["--cookies", COOKIES_FILE]
+    cmd.append(job["url"])
+    return cmd
+
+
+def parse_progress_line(line):
+    """解析 @P@百分比|速度|剩余 这一行，返回 (percent, speed, eta)。"""
+    body = line[len(PROGRESS_PREFIX):]
+    pieces = (body.split("|") + ["", "", ""])[:3]
+    percent = None
+    try:
+        percent = float(pieces[0].strip().rstrip("%"))
+    except (ValueError, AttributeError):
+        pass
+    speed = pieces[1].strip()
+    eta = pieces[2].strip()
+    if speed.lower() in ("unknown", "n/a"):
+        speed = ""
+    if eta.lower() in ("unknown", "n/a"):
+        eta = ""
+    return percent, speed, eta
+
+
+def run_job(jid):
+    """工作线程里真正执行一个下载任务。"""
+    with LOCK:
+        job = dict(JOBS.get(jid) or {})
+    if not job:
+        return
+
+    update_job(jid, status="downloading", phase="准备中", progress=0.0)
+
+    # 下载前给下载目录拍快照：完成后靠差集判断这次新增了哪个文件
+    before = core.snapshot_videos(OUTDIR)
+    cmd = build_job_cmd(job)
+    err_line = ""
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+    except Exception as exc:  # 连进程都起不来（比如 python 环境被删）
+        update_job(jid, status="error", error=f"启动下载器失败：{exc}", phase="")
+        return
+
+    # 逐行读输出：进度行喂给前端，错误行记下来
+    for raw in iter(proc.stdout.readline, b""):
+        line = core.decode_output(raw).strip()
+        if not line:
+            continue
+
+        if line.startswith(PROGRESS_PREFIX):
+            percent, speed, eta = parse_progress_line(line)
+            fields = {"speed": speed, "eta": eta}
+            if percent is not None:
+                fields["progress"] = max(0.0, min(100.0, percent))
+            update_job(jid, **fields)
+            continue
+
+        if "Destination:" in line:
+            # 目标文件名里带 .m4a 的是音轨流，其余（.fXXXX.mp4）是视频流
+            phase = "下载音轨" if line.lower().endswith(".m4a") else "下载视频"
+            update_job(jid, phase=phase)
+        elif "[Merger]" in line:
+            update_job(jid, status="merging", phase="合并音视频", progress=100.0)
+        elif line.upper().startswith("ERROR:"):
+            err_line = line[6:].strip()
+        elif "premium member" in line:
+            # 会员画质缺失的提示：不算错误，只在进度阶段旁注一下
+            pass
+
+    rc = proc.wait()
+
+    # 比对下载前后的文件，确认到底有没有产生新文件
+    after = core.snapshot_videos(OUTDIR)
+    new_files = sorted(name for name in after if name not in before)
+
+    if new_files:
+        name = new_files[0]
+        update_job(
+            jid,
+            status="done",
+            progress=100.0,
+            phase="已完成",
+            filename=name,
+            size=after.get(name, 0),
+            speed="",
+            eta="",
+        )
+    elif rc == 0:
+        # 正常退出但没有新文件：同名文件已存在，yt-dlp 按 --no-overwrites 跳过了
+        update_job(jid, status="skipped", phase="已跳过", speed="", eta="")
+    else:
+        update_job(
+            jid,
+            status="error",
+            phase="失败",
+            error=err_line or f"下载器返回错误码 {rc}",
+            speed="",
+            eta="",
+        )
+
+
+def worker_loop():
+    """单线程串行消费队列：同一时间只跑一个下载，避免抢带宽和文件冲突。"""
+    while True:
+        jid = TASK_QUEUE.get()
+        try:
+            run_job(jid)
+        except Exception as exc:  # 兜底，工作线程绝不能死
+            update_job(jid, status="error", phase="失败", error=str(exc))
+
+
+# ------------------------------------------------------------
+# 三、其他接口
+# ------------------------------------------------------------
+
+def api_clear():
+    """清掉已结束的任务（done / skipped / error）。"""
+    with LOCK:
+        keep = [jid for jid in JOB_ORDER
+                if JOBS.get(jid, {}).get("status") not in ("done", "skipped", "error")]
+        for jid in list(JOB_ORDER):
+            if jid not in keep:
+                JOBS.pop(jid, None)
+        JOB_ORDER[:] = keep
+    return {"ok": True}
+
+
+def api_open_folder():
+    """在资源管理器里打开下载目录。"""
+    try:
+        os.startfile(OUTDIR)  # Windows 专用：等同于双击文件夹
+        return {"ok": True}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+# ------------------------------------------------------------
+# 四、HTTP 服务
+# ------------------------------------------------------------
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    # 关掉默认的访问日志（pythonw 下没地方看，也没必要）
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        # 禁止缓存：否则轮询拿到旧数据
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, data, code=200):
+        self._send(code, json.dumps(data, ensure_ascii=False))
+
+    # ---------- GET ----------
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html"):
+            try:
+                with open(WEB_INDEX, "rb") as f:
+                    self._send(200, f.read(), "text/html; charset=utf-8")
+            except OSError:
+                self._send(500, "missing web/index.html", "text/plain; charset=utf-8")
+            return
+
+        # 矢量图标（页面顶栏的印章 + 浏览器标签页图标）
+        if path == "/icon.svg":
+            try:
+                with open(WEB_ICON, "rb") as f:
+                    self._send(200, f.read(), "image/svg+xml")
+            except OSError:
+                self._send(404, "missing web/icon.svg", "text/plain; charset=utf-8")
+            return
+
+        # 浏览器默认会来要 /favicon.ico，直接给多尺寸 ico
+        if path == "/favicon.ico":
+            try:
+                with open(APP_ICON, "rb") as f:
+                    self._send(200, f.read(), "image/x-icon")
+            except OSError:
+                self._send(404, "missing app.ico", "text/plain; charset=utf-8")
+            return
+
+        if path == "/api/state":
+            with LOCK:
+                jobs = [job_public(JOBS[jid]) for jid in JOB_ORDER if jid in JOBS]
+            self._json({
+                "ok": True,
+                "jobs": jobs,
+                "dir": OUTDIR,
+                "cookies": cookies_ready(),
+                "active": any(j["status"] in ("queued", "downloading", "merging") for j in jobs),
+            })
+            return
+
+        self._json({"ok": False, "error": "not found"}, 404)
+
+    # ---------- POST ----------
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            self._json({"ok": False, "error": "请求格式不对"}, 400)
+            return
+
+        if path == "/api/parse":
+            self._json(api_parse(payload))
+        elif path == "/api/jobs":
+            self._json(api_create_job(payload))
+        elif path == "/api/open":
+            self._json(api_open_folder())
+        elif path == "/api/clear":
+            self._json(api_clear())
+        elif path == "/api/exit":
+            self._json({"ok": True})
+            # 稍微延迟一下再停机，保证响应先写回去
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+        else:
+            self._json({"ok": False, "error": "not found"}, 404)
+
+
+# ------------------------------------------------------------
+# 五、启动入口 + 打开独立窗口
+# ------------------------------------------------------------
+
+def find_browser():
+    """按优先级找 Chrome，再找 Edge，返回可执行文件路径或 None。"""
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def open_app_window():
+    """
+    用 --app 模式打开本地页面：没有地址栏、没有标签页，像原生软件的窗口。
+    页面加载失败也无所谓 —— 服务起来后会自动重试。
+    环境变量 BILI_NO_WINDOW=1 时跳过开窗（自动化测试/调试用）。
+    """
+    if os.environ.get("BILI_NO_WINDOW") == "1":
+        return
+    url = f"http://{HOST}:{PORT}/"
+    browser = find_browser()
+    try:
+        if browser:
+            subprocess.Popen([
+                browser,
+                f"--app={url}",
+                "--window-size=1220,860",
+            ])
+        else:
+            import webbrowser
+            webbrowser.open(url)
+    except Exception:
+        pass
+
+
+class SingleInstanceHTTPServer(http.server.ThreadingHTTPServer):
+    """
+    禁止端口复用，保证"同一时间只有一个服务实例"。
+
+    为什么必须关：Python 默认 allow_reuse_address=True，在 Windows 上对应
+    SO_REUSEADDR，它允许第二个进程也绑定到同一端口。那样 main() 里
+    "绑定失败 => 已有实例在跑" 的判断就会失效，结果会同时跑起两个服务，
+    任务队列和进度各管各的，界面看起来像抽风。
+
+    光关掉还不保险：Windows 的 SO_REUSEADDR 还有个"抢占"语义 —— 对方只要
+    带了这个选项就能把端口从你手里抢走。所以这里再加一层 SO_EXCLUSIVEADDRUSE
+    （Windows 专属），真正独占端口，第二个实例会立刻收到 OSError。
+    """
+    allow_reuse_address = False
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def main():
+    # 尝试绑定端口。绑不上说明已经有一个实例在跑 → 直接给它开个窗口
+    try:
+        server = SingleInstanceHTTPServer((HOST, PORT), Handler)
+    except OSError:
+        open_app_window()
+        return
+
+    # 工作线程：消费下载队列
+    threading.Thread(target=worker_loop, daemon=True).start()
+
+    # 等服务真正就绪后再开窗口（serve_forever 马上会开始监听）
+    threading.Timer(0.4, open_app_window).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

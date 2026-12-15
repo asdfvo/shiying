@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 本地凭据与日志（切勿提交）
+cookies.txt
+*.log
+
+# 图标构建临时目录
+icon_src/_work/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+Desktop.ini

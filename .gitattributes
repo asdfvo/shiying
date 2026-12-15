@@ -1,0 +1,5 @@
+# 统一换行规则：代码文件 LF；Windows 批处理必须保持 CRLF（cmd 按行解析，LF 会出错）
+* text=auto eol=lf
+*.bat text eol=crlf
+*.ico binary
+*.png binary
