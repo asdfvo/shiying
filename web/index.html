@@ -174,6 +174,35 @@ body{
 }
 .btn.accent:hover:not(:disabled){ transform:translateY(-1px); box-shadow:0 14px 26px -12px rgba(150,59,37,.8); }
 
+/* 底部两个下载按钮并排：主按钮按当前片段设置下载，次按钮忽略片段直接下完整视频 */
+.download-row{
+  display:flex;
+  gap:10px;
+  margin-top:16px;
+}
+.download-row .btn{
+  flex:1;
+  min-width:0;
+  width:auto;
+  margin-top:0;
+  padding:0 12px;
+  font-size:13.5px;
+  letter-spacing:.04em;
+}
+.btn.outline{
+  height:46px;
+  color:var(--ink-2);
+  background:#FDFBF7;
+  border:1.5px solid var(--line-2);
+  box-shadow:none;
+}
+.btn.outline:hover:not(:disabled){
+  color:var(--accent-2);
+  border-color:rgba(176,82,58,.55);
+  background:var(--accent-soft);
+  transform:translateY(-1px);
+}
+
 .ghost{
   font-family:inherit;
   font-size:12.5px;
@@ -721,7 +750,10 @@ body{
           </div>
         </div>
 
-        <button class="btn accent" id="btnDownload">开始下载</button>
+        <div class="download-row">
+          <button class="btn accent" id="btnDownload">开始下载</button>
+          <button class="btn outline" id="btnFullDownload" title="忽略片段选择，直接下载完整视频">下载完整视频</button>
+        </div>
       </div>
     </section>
 
@@ -1035,14 +1067,18 @@ function renderResult() {
 
 function updateDownloadBtn() {
   const btn = $("btnDownload");
+  const btnFull = $("btnFullDownload");
   if (parsed && parsed.is_playlist) {
     btn.textContent = selectedParts.size
       ? "开始下载 · 已选 " + selectedParts.size + " 项"
       : "请至少选择一个分 P";
     btn.disabled = selectedParts.size === 0;
+    // 完整视频按钮同样依赖已选的分 P（多 P 视频下会下载所有选中的分 P）
+    btnFull.disabled = selectedParts.size === 0;
   } else {
     btn.textContent = "开始下载";
-    btn.disabled = false;
+    btn.disabled = !parsed;
+    btnFull.disabled = !parsed;
   }
 }
 
@@ -1088,16 +1124,14 @@ $("selNone").addEventListener("click", () => {
 });
 
 /* ---------- 创建下载任务 ---------- */
-$("btnDownload").addEventListener("click", async () => {
+// 把任务加入队列。range 为 [开始秒, 结束秒] 时只下片段，传 null 则下载完整视频。
+async function submitJobs(range) {
   if (!parsed) return;
-  // 重新读一遍下拉框（防止有漏掉的联动），不合法就拦下来
-  const clip = refreshClip();
-  if (!clip.ok) { toast($("clipTip").textContent); return; }
-
   const btn = $("btnDownload");
+  const btnFull = $("btnFullDownload");
   btn.disabled = true;
+  btnFull.disabled = true;
 
-  const range = clip.range;
   const segLabel = range ? " · 片段 " + fmtClock(range[0]) + "–" + fmtClock(range[1]) : "";
   const clipFields = range ? { start_sec: range[0], end_sec: range[1] } : {};
 
@@ -1133,6 +1167,21 @@ $("btnDownload").addEventListener("click", async () => {
   } finally {
     updateDownloadBtn();
   }
+}
+
+// 主按钮：按当前片段选择下载（默认完整视频，选了起止时间就只下片段）
+$("btnDownload").addEventListener("click", async () => {
+  if (!parsed) return;
+  // 重新读一遍下拉框（防止有漏掉的联动），不合法就拦下来
+  const clip = refreshClip();
+  if (!clip.ok) { toast($("clipTip").textContent); return; }
+  submitJobs(clip.range);
+});
+
+// 次按钮：忽略片段下拉框，直接下载完整视频（多 P 时下载所有选中的分 P）
+$("btnFullDownload").addEventListener("click", async () => {
+  if (!parsed) return;
+  submitJobs(null);
 });
 
 /* ---------- 任务队列渲染 ---------- */
