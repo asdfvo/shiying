@@ -653,6 +653,38 @@ body{
 .job-meta .err{ color:var(--err); }
 .job-meta .okfile{ color:var(--ink-2); }
 
+/* 任务卡片右下角的操作区：打开目录 / 转 MP3 */
+.job-acts{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  margin-left:auto;
+}
+.job-act{
+  font-family:inherit;
+  font-size:11.5px;
+  letter-spacing:.03em;
+  line-height:1.4;
+  padding:3px 10px;
+  border-radius:8px;
+  cursor:pointer;
+  background:#fff;
+  border:1px solid var(--line-2);
+  color:var(--ink-2);
+  transition:all .15s ease;
+  white-space:nowrap;
+}
+.job-act:hover:not(:disabled){ border-color:var(--ink-2); color:var(--ink); }
+/* 转 MP3 用青瓷色，和左侧「转为 MP3」按钮保持同一套语义色 */
+.job-act.mp3{
+  color:var(--jade);
+  border-color:rgba(62,111,104,.42);
+  background:var(--jade-soft);
+}
+.job-act.mp3:hover:not(:disabled){ background:#D3E6E1; border-color:var(--jade); color:#2C554F; }
+.job-act:disabled{ opacity:.6; cursor:default; }
+.job-act[hidden]{ display:none; }
+
 /* ---------------- 空状态 ---------------- */
 .empty{
   padding:46px 0 34px;
@@ -693,6 +725,157 @@ body{
   overflow:hidden;
   text-overflow:ellipsis;
   white-space:nowrap;
+}
+.foot-right{ display:flex; align-items:center; gap:14px; flex:none; }
+
+/* ---------------- 顶栏右侧按钮组 ---------------- */
+.top-actions{ display:flex; align-items:center; gap:10px; flex:none; }
+
+/* ---------------- 切换下载目录弹窗 ---------------- */
+.modal-mask{
+  position:fixed;
+  inset:0;
+  background:rgba(37,33,27,.42);
+  backdrop-filter:blur(2px);
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  padding:24px;
+  z-index:20;
+  animation:maskin .18s ease both;
+}
+.modal-mask[hidden]{ display:none; }
+@keyframes maskin{ from{ opacity:0; } to{ opacity:1; } }
+
+.modal{
+  width:min(540px, 100%);
+  background:var(--card);
+  border:1px solid var(--line);
+  border-radius:20px;
+  box-shadow:0 30px 70px -24px rgba(30,22,12,.55), 0 2px 4px rgba(45,34,20,.06);
+  padding:24px 26px 22px;
+  animation:popin .2s cubic-bezier(.2,.8,.3,1) both;
+}
+@keyframes popin{
+  from{ opacity:0; transform:translateY(10px) scale(.985); }
+  to  { opacity:1; transform:none; }
+}
+.modal-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  margin-bottom:6px;
+}
+.modal-head h3{
+  font-size:16px;
+  font-weight:600;
+  letter-spacing:.08em;
+  display:flex;
+  align-items:center;
+  gap:9px;
+}
+.modal-head h3::before{
+  content:"";
+  width:6px; height:6px;
+  border-radius:50%;
+  background:var(--accent);
+}
+.modal-x{
+  width:30px; height:30px;
+  border:none;
+  border-radius:9px;
+  background:transparent;
+  color:var(--muted);
+  font-size:13px;
+  line-height:1;
+  cursor:pointer;
+  transition:all .15s ease;
+}
+.modal-x:hover{ background:#EFE9DC; color:var(--ink); }
+.modal-desc{
+  font-size:12.5px;
+  color:var(--muted);
+  letter-spacing:.02em;
+  margin-bottom:16px;
+}
+.dir-current{
+  display:flex;
+  align-items:baseline;
+  gap:10px;
+  padding:10px 13px;
+  margin-bottom:16px;
+  background:#F3EEE3;
+  border:1px solid var(--line);
+  border-radius:11px;
+}
+.dir-current-label{
+  flex:none;
+  font-size:11.5px;
+  color:var(--muted);
+  letter-spacing:.06em;
+}
+.dir-current-path{
+  font-family:Consolas,"Cascadia Mono",monospace;
+  font-size:12px;
+  color:var(--ink-2);
+  word-break:break-all;
+  line-height:1.5;
+}
+.dir-field-label{
+  display:block;
+  font-size:12px;
+  color:var(--ink-2);
+  letter-spacing:.05em;
+  margin-bottom:7px;
+}
+.dir-input-row{ display:flex; gap:9px; }
+.dir-input{
+  flex:1;
+  min-width:0;
+  height:40px;
+  padding:0 13px;
+  font-family:Consolas,"Cascadia Mono",monospace;
+  font-size:12.5px;
+  color:var(--ink);
+  background:#fff;
+  border:1.5px solid var(--line-2);
+  border-radius:10px;
+  outline:none;
+  transition:border-color .15s ease, box-shadow .15s ease;
+}
+.dir-input:focus{
+  border-color:rgba(176,82,58,.65);
+  box-shadow:0 0 0 3px rgba(176,82,58,.12);
+}
+.dir-input::placeholder{ color:#B9AF9C; }
+.dir-input-row .btn{
+  flex:none;
+  height:40px;
+  padding:0 16px;
+  font-size:12.5px;
+  width:auto;
+  margin-top:0;
+}
+.modal .inline-error{ margin-top:12px; }
+.modal-actions{
+  display:flex;
+  justify-content:flex-end;
+  align-items:center;
+  gap:10px;
+  margin-top:20px;
+}
+.modal-actions .btn{
+  width:auto;
+  height:38px;
+  margin-top:0;
+  padding:0 22px;
+  font-size:13px;
+}
+.modal-actions .ghost{
+  height:38px;
+  padding:0 18px;
+  font-size:12.5px;
+  border-radius:12px;
 }
 
 /* ---------------- 轻提示 ---------------- */
@@ -737,7 +920,10 @@ body{
         <p>Bilibili &amp; Douyin · Local Downloader</p>
       </div>
     </div>
-    <button class="ghost" id="btnOpenDir">打开下载目录</button>
+    <div class="top-actions">
+      <button class="ghost" id="btnChangeDir" title="更改下载和转 MP3 的保存位置">切换下载目录</button>
+      <button class="ghost" id="btnOpenDir">打开下载目录</button>
+    </div>
   </header>
 
   <main class="grid">
@@ -861,9 +1047,38 @@ body{
 
   <footer class="foot">
     <span class="path" id="dirLabel">下载目录读取中…</span>
-    <button class="link" id="btnExit">退出程序</button>
+    <div class="foot-right">
+      <button class="link" id="btnChangeDir2">更改目录</button>
+      <button class="link" id="btnExit">退出程序</button>
+    </div>
   </footer>
 
+</div>
+
+<!-- 切换下载目录弹窗 -->
+<div class="modal-mask" id="dirModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dirModalTitle">
+    <div class="modal-head">
+      <h3 id="dirModalTitle">切换下载目录</h3>
+      <button class="modal-x" id="dirCancelX" aria-label="关闭">✕</button>
+    </div>
+    <p class="modal-desc">之后下载的视频和转出的 MP3 都会保存到新目录，设置会被记住，下次启动继续生效。</p>
+    <div class="dir-current">
+      <span class="dir-current-label">当前目录</span>
+      <span class="dir-current-path" id="dirCurPath">—</span>
+    </div>
+    <label class="dir-field-label" for="dirInput">新目录</label>
+    <div class="dir-input-row">
+      <input class="dir-input" id="dirInput" type="text" spellcheck="false"
+             autocomplete="off" placeholder="例如 D:\Videos">
+      <button class="btn outline" id="dirBrowse">浏览…</button>
+    </div>
+    <div class="inline-error" id="dirError" hidden></div>
+    <div class="modal-actions">
+      <button class="ghost" id="dirCancel">取消</button>
+      <button class="btn primary" id="dirSave">确定切换</button>
+    </div>
+  </div>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -1301,13 +1516,53 @@ function makeJobCard(job) {
     '</div>' +
     '<div class="bar"><i></i></div>' +
     '<div class="job-meta"></div>';
+
+  // 卡片右下角的操作区（用 div 而不是 span：刷新文本时会清掉 meta 里的所有 span）
+  const acts = document.createElement("div");
+  acts.className = "job-acts";
+
+  // 「打开目录」：优先定位到该任务自己的文件（切换过目录后旧任务仍然能打开对的位置）
   const btnOpen = document.createElement("button");
-  btnOpen.className = "link job-open";
+  btnOpen.className = "job-act";
   btnOpen.textContent = "打开目录";
   btnOpen.hidden = true;
-  btnOpen.addEventListener("click", () => api("/api/open", {}));
-  card.querySelector(".job-meta").appendChild(btnOpen);
+  btnOpen.addEventListener("click", () => {
+    const path = card._jobPath || "";
+    api("/api/open", path ? { path } : {});
+  });
+  acts.appendChild(btnOpen);
+
+  // 「转 MP3」：已下载完成的视频一键转音频，不用去文件夹里找文件再拖进来
+  const btnMp3 = document.createElement("button");
+  btnMp3.className = "job-act mp3";
+  btnMp3.textContent = "转 MP3";
+  btnMp3.title = "把已下载视频的音轨转成 MP3，保存到下载目录";
+  btnMp3.hidden = true;
+  btnMp3.addEventListener("click", async () => {
+    if (!card._jobId || btnMp3.disabled) return;
+    btnMp3.disabled = true;
+    btnMp3.textContent = "提交中…";
+    try {
+      const r = await api("/api/mp3-from-job", { id: card._jobId });
+      if (r.ok) {
+        toast(r.reused ? "这个视频已经在转 MP3 了" : "已加入队列 · 正在转换为 MP3");
+        poll();
+      } else {
+        toast(r.error || "转 MP3 失败");
+      }
+    } catch (e) {
+      toast("服务没有响应，可能已经退出");
+    } finally {
+      btnMp3.disabled = false;
+      btnMp3.textContent = "转 MP3";
+    }
+  });
+  acts.appendChild(btnMp3);
+
+  card.querySelector(".job-meta").appendChild(acts);
+  card._acts = acts;
   card._openBtn = btnOpen;
+  card._mp3Btn = btnMp3;
   return card;
 }
 
@@ -1338,15 +1593,15 @@ function updateJobCard(card, job) {
 
   // 第三行文字按状态组合
   const meta = card.querySelector(".job-meta");
-  // 先清掉除"打开目录"按钮以外的文本节点
+  // 先清掉除操作区以外的文本节点（操作区是 div，不会被这里的 span 选择器删掉）
   meta.querySelectorAll("span").forEach(s => s.remove());
-  const openBtn = card._openBtn;
+  const acts = card._acts;
 
   const add = (cls, text) => {
     const s = document.createElement("span");
     if (cls) s.className = cls;
     s.textContent = text;
-    meta.insertBefore(s, openBtn);
+    meta.insertBefore(s, acts);
   };
 
   if (job.status === "queued") {
@@ -1376,7 +1631,12 @@ function updateJobCard(card, job) {
   if (job.start_sec != null && job.end_sec != null) {
     add("", "片段 " + fmtClock(job.start_sec) + "–" + fmtClock(job.end_sec));
   }
-  openBtn.hidden = job.status !== "done";
+  // 记住任务 id 和文件路径：点「打开目录 / 转 MP3」时要用
+  card._jobId = job.id;
+  card._jobPath = job.path || "";
+  card._openBtn.hidden = job.status !== "done";
+  // 只有下载完成的「视频」任务才显示快捷转 MP3 按钮（MP3 任务本身不再重复给）
+  card._mp3Btn.hidden = !(job.status === "done" && !isMp3);
 }
 
 function renderJobs(jobs) {
@@ -1404,6 +1664,7 @@ function renderJobs(jobs) {
 
 /* ---------- 轮询服务端状态 ---------- */
 let polling = false;
+let currentDir = "";   // 当前下载目录（用于切换目录弹窗回显）
 
 async function poll() {
   if (polling) return;
@@ -1413,7 +1674,10 @@ async function poll() {
     if (res.ok) {
       lastJobs = res.jobs;
       renderJobs(lastJobs);
+      currentDir = res.dir;
       $("dirLabel").textContent = "下载到 " + res.dir;
+      $("dirLabel").title = res.dir;
+      if (!$("dirModal").hidden) $("dirCurPath").textContent = res.dir;
 
       hasCookies = !!res.cookies;
       const cs = $("cookieState");
@@ -1424,10 +1688,7 @@ async function poll() {
       syncQualitySeg();
     }
   } catch (e) {
-    // 服务退出了：停止轮询并提示
-    if (polling) {
-      clearInterval(pollTimer);
-    }
+    // 服务暂时没响应（比如重启中）：继续轮询，服务恢复后页面会自动接上
   } finally {
     polling = false;
   }
@@ -1497,6 +1758,99 @@ dz.addEventListener("drop", (e) => {
   const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
   if (f) uploadLocalFile(f);
 });
+
+/* ---------- 切换下载目录弹窗 ---------- */
+const dirModal = $("dirModal");
+const dirInput = $("dirInput");
+
+function showDirError(text) {
+  const box = $("dirError");
+  if (!text) { box.hidden = true; return; }
+  box.textContent = text;
+  box.hidden = false;
+}
+
+function openDirModal() {
+  $("dirCurPath").textContent = currentDir || "读取中…";
+  dirInput.value = currentDir || "";
+  showDirError("");
+  dirModal.hidden = false;
+  dirInput.focus();
+  dirInput.select();
+}
+
+function closeDirModal() {
+  dirModal.hidden = true;
+  showDirError("");   // 顺手清掉上次的错误提示，下次打开是干净状态
+}
+
+// 右上角「切换下载目录」和底栏「更改目录」打开同一个弹窗
+$("btnChangeDir").addEventListener("click", openDirModal);
+$("btnChangeDir2").addEventListener("click", openDirModal);
+$("dirCancel").addEventListener("click", closeDirModal);
+$("dirCancelX").addEventListener("click", closeDirModal);
+// 点遮罩空白处关闭
+dirModal.addEventListener("mousedown", (e) => {
+  if (e.target === dirModal) closeDirModal();
+});
+// Esc 关闭弹窗
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !dirModal.hidden) closeDirModal();
+});
+// 输入框里按回车 = 点「确定切换」
+dirInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); saveDir(); }
+});
+
+// 「浏览…」：请服务端弹系统选择文件夹对话框，选中后只填进输入框，点确定才真正切换
+$("dirBrowse").addEventListener("click", async () => {
+  const btn = $("dirBrowse");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "选择中…";
+  showDirError("");
+  try {
+    const r = await api("/api/dir/pick", {});
+    if (!r.ok) {
+      showDirError(r.error || "打开选择框失败");
+    } else if (r.dir) {
+      dirInput.value = r.dir;
+      dirInput.focus();
+    }
+    // cancelled 表示用户点了取消，什么都不做
+  } catch (e) {
+    showDirError("服务没有响应，可能已经退出");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "浏览…";
+  }
+});
+
+// 「确定切换」：把输入框里的路径交给服务端校验、创建并保存
+async function saveDir() {
+  const btn = $("dirSave");
+  if (btn.disabled) return;
+  const dir = dirInput.value.trim();
+  if (!dir) { showDirError("请输入要保存的文件夹路径"); return; }
+  btn.disabled = true;
+  btn.textContent = "切换中…";
+  try {
+    const r = await api("/api/dir/set", { dir });
+    if (r.ok) {
+      closeDirModal();
+      toast("下载目录已切换到 " + r.dir);
+      poll();   // 立刻刷新底栏显示和队列
+    } else {
+      showDirError(r.error || "切换失败");
+    }
+  } catch (e) {
+    showDirError("服务没有响应，可能已经退出");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "确定切换";
+  }
+}
+$("dirSave").addEventListener("click", saveDir);
 
 /* ---------- 顶栏与底栏按钮 ---------- */
 $("btnOpenDir").addEventListener("click", async () => {

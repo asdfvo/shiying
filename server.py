@@ -18,7 +18,10 @@
     POST /api/parse      解析链接（标题、UP主、分P清单）
     POST /api/jobs       创建下载任务（kind=video 下载视频 / kind=mp3 提取音频转 MP3）
     POST /api/mp3-local  上传本地视频文件并转为 MP3（请求体是文件原始字节）
-    POST /api/open       打开下载目录（资源管理器）
+    POST /api/mp3-from-job 把队列里已下载完成的视频直接转 MP3（不用再拖文件）
+    POST /api/dir/set    切换下载目录（写入 config.json，下次启动继续生效）
+    POST /api/dir/pick   弹出系统「选择文件夹」对话框，返回选中的路径
+    POST /api/open       打开下载目录（资源管理器）；传 path 则打开指定文件/文件夹
     POST /api/clear      清除已结束的任务
     POST /api/exit       退出服务
 
@@ -61,8 +64,32 @@ WEB_INDEX = os.path.join(BASE_DIR, "web", "index.html")
 WEB_ICON = os.path.join(BASE_DIR, "web", "icon.svg")
 APP_ICON = os.path.join(BASE_DIR, "app.ico")
 COOKIES_FILE = os.path.join(BASE_DIR, "cookies.txt")
-# 下载目录默认是桌面；环境变量 BILI_OUTDIR 只是为了自动化测试时把文件引到临时目录
-OUTDIR = os.environ.get("BILI_OUTDIR") or core.desktop_dir()
+# 用户配置（目前只存下载目录）：切换目录后写在这里，下次启动继续生效
+CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+
+
+def _load_config():
+    """读 config.json；文件不存在或内容损坏都当成空配置，绝不影响启动。"""
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_config(data):
+    """原子写 config.json：先写临时文件再替换，避免写一半时断电把配置弄坏。"""
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_FILE)
+
+
+# 下载目录优先级：环境变量 BILI_OUTDIR（自动化测试用）> config.json 记住的目录 > 桌面
+OUTDIR = (os.environ.get("BILI_OUTDIR")
+          or (_load_config().get("outdir") or "").strip()
+          or core.desktop_dir())
 
 # ------------------------------------------------------------
 # 任务存储（内存里，进程退出即清空）
@@ -95,6 +122,8 @@ def job_public(job):
         "eta": job["eta"],
         "phase": job["phase"],
         "filename": job["filename"],
+        # 完成后的文件绝对路径（切换过下载目录也能准确定位旧任务的文件）
+        "path": job.get("path", ""),
         "size": job["size"],
         "size_text": core.human_size(job["size"]) if job["size"] else "",
         "error": job["error"],
@@ -235,6 +264,7 @@ def api_create_job(payload):
         "eta": "",
         "phase": "排队中",
         "filename": "",
+        "path": "",             # 完成后的文件绝对路径
         "size": 0,
         "error": "",
         "created": time.time(),
@@ -349,6 +379,7 @@ def run_douyin_job(jid, job):
             progress=100.0,
             phase="已完成",
             filename=out.get("filename", ""),
+            path=os.path.join(OUTDIR, out.get("filename", "")) if out.get("filename") else "",
             size=out.get("size", 0),
             speed="",
             eta="",
@@ -359,6 +390,7 @@ def run_douyin_job(jid, job):
             status="skipped",
             phase="已跳过",
             filename=out.get("filename", ""),
+            path=os.path.join(OUTDIR, out.get("filename", "")) if out.get("filename") else "",
             size=out.get("size", 0),
             speed="",
             eta="",
@@ -458,6 +490,7 @@ def run_job(jid):
             progress=100.0,
             phase="已完成",
             filename=name,
+            path=os.path.join(OUTDIR, name),
             size=after.get(name, 0),
             speed="",
             eta="",
@@ -576,7 +609,8 @@ def run_bili_mp3_job(jid, job):
     if new_files:
         name = new_files[0]
         update_job(jid, status="done", progress=100.0, phase="已完成",
-                   filename=name, size=after.get(name, 0), speed="", eta="")
+                   filename=name, path=os.path.join(OUTDIR, name),
+                   size=after.get(name, 0), speed="", eta="")
     elif rc == 0:
         # 正常退出但没有新文件：同名 mp3 已存在，yt-dlp 按 --no-overwrites 跳过了
         update_job(jid, status="skipped", phase="已跳过", speed="", eta="")
@@ -625,7 +659,7 @@ def run_douyin_mp3_job(jid, job):
 
         if os.path.isfile(dst):
             update_job(jid, status="skipped", phase="已跳过", filename=mp3_name,
-                       size=os.path.getsize(dst), speed="", eta="")
+                       path=dst, size=os.path.getsize(dst), speed="", eta="")
             return
 
         update_job(jid, status="downloading", phase="转换为 MP3", progress=60.0, speed="", eta="")
@@ -637,7 +671,7 @@ def run_douyin_mp3_job(jid, job):
         res = mp3_convert.extract_audio(src_path, dst, progress_cb=on_conv, ffmpeg_dir=core.FFMPEG_DIR)
         if res.get("status") == "done":
             update_job(jid, status="done", progress=100.0, phase="已完成",
-                       filename=mp3_name, size=res.get("size", 0), speed="", eta="")
+                       filename=mp3_name, path=dst, size=res.get("size", 0), speed="", eta="")
         else:
             update_job(jid, status="error", phase="失败",
                        error=res.get("error") or "转换为 MP3 失败", speed="", eta="")
@@ -657,7 +691,7 @@ def run_local_mp3_job(jid, job):
 
         if os.path.isfile(dst):
             update_job(jid, status="skipped", phase="已跳过", filename=out_name,
-                       size=os.path.getsize(dst), speed="", eta="")
+                       path=dst, size=os.path.getsize(dst), speed="", eta="")
             return
 
         def on_conv(pct, speed, eta):
@@ -667,7 +701,7 @@ def run_local_mp3_job(jid, job):
         res = mp3_convert.extract_audio(src, dst, progress_cb=on_conv, ffmpeg_dir=core.FFMPEG_DIR)
         if res.get("status") == "done":
             update_job(jid, status="done", progress=100.0, phase="已完成",
-                       filename=out_name, size=res.get("size", 0), speed="", eta="")
+                       filename=out_name, path=dst, size=res.get("size", 0), speed="", eta="")
         else:
             update_job(jid, status="error", phase="失败",
                        error=res.get("error") or "转换为 MP3 失败", speed="", eta="")
@@ -687,7 +721,7 @@ def create_local_mp3_job(filename, local_path, local_dir):
         "kind": "mp3",
         "platform": "local",
         "items": "",
-        "title": f"{filename} → MP3",
+        "title": f"{os.path.splitext(filename)[0]} → MP3",
         "best": False,
         "start_sec": None,
         "end_sec": None,
@@ -699,6 +733,7 @@ def create_local_mp3_job(filename, local_path, local_dir):
         "eta": "",
         "phase": "排队中",
         "filename": "",
+        "path": "",
         "size": 0,
         "error": "",
         "created": time.time(),
@@ -736,13 +771,140 @@ def api_clear():
     return {"ok": True}
 
 
-def api_open_folder():
-    """在资源管理器里打开下载目录。"""
+def api_open_folder(payload=None):
+    """
+    在资源管理器里打开下载目录。
+    传了 path 时：是文件就打开所在文件夹并选中它，是文件夹就打开它。
+    """
+    target = ((payload or {}).get("path") or "").strip()
     try:
-        os.startfile(OUTDIR)  # Windows 专用：等同于双击文件夹
+        if target and os.path.isfile(target):
+            # explorer 的 /select 参数会让资源管理器打开文件夹并高亮该文件
+            subprocess.Popen(["explorer", "/select,", target])
+            return {"ok": True}
+        folder = target if target and os.path.isdir(target) else OUTDIR
+        os.makedirs(folder, exist_ok=True)
+        os.startfile(folder)  # Windows 专用：等同于双击文件夹
         return {"ok": True}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+
+
+# 文件夹选择框辅助脚本：单独起一个子进程跑 tkinter，弹窗不会阻塞 HTTP 线程
+PICK_HELPER = os.path.join(BASE_DIR, "pick_dir.py")
+
+
+def has_active_jobs():
+    """队列里是否还有没结束的任务。"""
+    with LOCK:
+        return any(JOBS.get(jid, {}).get("status") in ("queued", "downloading", "merging")
+                   for jid in JOB_ORDER)
+
+
+def api_set_dir(payload):
+    """
+    POST /api/dir/set：切换下载目录。
+    切之前先把目录建好、试写一个探测文件确认能写；成功后写进 config.json 记住。
+    """
+    global OUTDIR
+    # 用户可能把带引号的路径直接粘进来（复制自资源管理器地址栏），先去掉首尾引号
+    raw = (payload.get("dir") or "").strip().strip('"').strip("'")
+    if not raw:
+        return {"ok": False, "error": "目录不能为空"}
+    # 支持 %USERPROFILE% 这类环境变量和 ~
+    path = os.path.normpath(os.path.expandvars(os.path.expanduser(raw)))
+    if not os.path.isabs(path):
+        return {"ok": False, "error": "请输入完整路径，例如 D:\\Videos"}
+    if os.path.exists(path) and not os.path.isdir(path):
+        return {"ok": False, "error": "这个路径是一个文件，不是文件夹"}
+    # 有任务在跑时不让切：同一任务里前后会读写 OUTDIR，中途换目录会判断错文件
+    if has_active_jobs():
+        return {"ok": False, "error": "还有任务在进行中，等队列跑完再切换目录"}
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "error": f"无法创建文件夹：{exc}"}
+    # 有些目录虽然存在但当前用户没有写权限，真写一个探测文件验证一下
+    probe = os.path.join(path, f".shiying_write_test_{uuid.uuid4().hex[:6]}")
+    try:
+        with open(probe, "wb") as f:
+            f.write(b"ok")
+        os.remove(probe)
+    except OSError as exc:
+        return {"ok": False, "error": f"这个文件夹不可写：{exc}"}
+
+    with LOCK:
+        OUTDIR = path
+    # 环境变量指定的目录（测试场景）不写配置文件，避免测试污染真实设置
+    if not os.environ.get("BILI_OUTDIR"):
+        cfg = _load_config()
+        cfg["outdir"] = path
+        try:
+            _save_config(cfg)
+        except OSError:
+            pass  # 配置写不进去不影响这次使用，只是下次启动回到默认
+    return {"ok": True, "dir": path}
+
+
+def api_pick_dir():
+    """POST /api/dir/pick：弹出系统「选择文件夹」对话框，返回选中的路径（取消则 cancelled）。"""
+    try:
+        proc = subprocess.run(
+            [sys.executable, PICK_HELPER, OUTDIR],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=600,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"打开选择框失败：{exc}"}
+    text = proc.stdout.decode("utf-8", "replace").strip()
+    if text.startswith("__ERR__"):
+        return {"ok": False, "error": "系统文件夹选择框不可用：" + text[7:].strip()}
+    if not text:
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+            return {"ok": False, "error": "选择框打开失败：" + (err[-1] if err else f"退出码 {proc.returncode}")}
+        return {"ok": True, "cancelled": True}   # 用户点了取消
+    return {"ok": True, "dir": os.path.normpath(text.splitlines()[-1].strip())}
+
+
+def api_mp3_from_job(payload):
+    """
+    POST /api/mp3-from-job：把已下载完成的视频直接加入「转 MP3」队列。
+    直接复用磁盘上已下载的原视频，不用重新下载，也不用用户去找文件拖进来。
+    """
+    jid = (payload.get("id") or "").strip()
+    with LOCK:
+        job = dict(JOBS.get(jid) or {})
+    if not job:
+        return {"ok": False, "error": "任务不存在"}
+    if job.get("kind") == "mp3":
+        return {"ok": False, "error": "这个任务本身就是 MP3"}
+    if job.get("status") not in ("done", "skipped"):
+        return {"ok": False, "error": "视频还没下载完成"}
+
+    # 优先用任务记录的绝对路径；老任务没记 path 时退回到「当前下载目录 + 文件名」
+    src = job.get("path") or ""
+    if not (src and os.path.isfile(src)):
+        name = job.get("filename") or ""
+        cand = os.path.join(OUTDIR, name) if name else ""
+        src = cand if cand and os.path.isfile(cand) else ""
+    if not src:
+        return {"ok": False, "error": "原视频文件不在了（可能已被移动或删除）"}
+
+    # 同一个文件已经在转换队列里（或刚转完）就直接复用，避免连点两下建出重复任务
+    with LOCK:
+        for other_id in JOB_ORDER:
+            other = JOBS.get(other_id) or {}
+            if (other.get("kind") == "mp3" and other.get("platform") == "local"
+                    and other.get("local_path") == src
+                    and other.get("status") in ("queued", "downloading", "merging")):
+                return {"ok": True, "id": other_id, "reused": True}
+
+    # local_dir 传空字符串：run_local_mp3_job 收尾时只删非空的 local_dir，不会动原视频
+    new_id = create_local_mp3_job(os.path.basename(src), src, "")
+    return {"ok": True, "id": new_id}
 
 
 # ------------------------------------------------------------
@@ -883,7 +1045,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/jobs":
             self._json(api_create_job(payload))
         elif path == "/api/open":
-            self._json(api_open_folder())
+            self._json(api_open_folder(payload))
+        elif path == "/api/dir/set":
+            self._json(api_set_dir(payload))
+        elif path == "/api/dir/pick":
+            self._json(api_pick_dir())
+        elif path == "/api/mp3-from-job":
+            self._json(api_mp3_from_job(payload))
         elif path == "/api/clear":
             self._json(api_clear())
         elif path == "/api/exit":
@@ -959,6 +1127,12 @@ class SingleInstanceHTTPServer(http.server.ThreadingHTTPServer):
 
 
 def main():
+    # 确保下载目录存在（配置里记住的目录可能被用户手动删掉了）
+    try:
+        os.makedirs(OUTDIR, exist_ok=True)
+    except OSError:
+        pass
+
     # 尝试绑定端口。绑不上说明已经有一个实例在跑 → 直接给它开个窗口
     try:
         server = SingleInstanceHTTPServer((HOST, PORT), Handler)
