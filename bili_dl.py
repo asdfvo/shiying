@@ -13,6 +13,7 @@
             可以整段粘贴 App 里的分享文案（由内置 douyin_dl 处理）
 
 选项：
+    --section A-B     只下载指定片段，例如 --section 1:15:00-1:20:00（B 站与抖音均支持）
     --4k              尝试取最高画质（4K/60帧），需要大会员 cookies 才有效（仅 B 站）
     --dir <目录>      改下载目录（默认：系统桌面）
     --cookies <文件>  指定 cookies.txt（默认自动查找脚本目录下的 cookies.txt，仅 B 站）
@@ -178,6 +179,91 @@ def make_html_url(url):
     - 带参数的链接原样保留（?p=3 这类分P参数对下载有意义）
     """
     return url.strip().strip('"').strip("'")
+
+
+# ============================================================
+# 时间点 / 片段时间工具（下载指定片段功能共用）
+# ============================================================
+
+def parse_timecode(text):
+    """
+    把用户写的时间解析成秒数。
+    支持三种写法（中文冒号也会自动转成英文冒号）：
+        1:15:00   -> 4500 秒（时:分:秒）
+        15:00     -> 900 秒（分:秒）
+        90        -> 90 秒（纯秒数，也支持小数如 90.5）
+    格式不对时抛 ValueError，调用方把消息直接展示给用户。
+    """
+    s = str(text if text is not None else "").strip()
+    s = s.replace("：", ":").replace(",", ".")
+    if not s:
+        raise ValueError("时间不能为空")
+    if not re.fullmatch(r"\d+(?:\.\d+)?(?::\d{1,2}(?:\.\d+)?){0,2}", s):
+        raise ValueError(f"时间格式不对：{text}（支持 1:15:00 / 15:00 / 90）")
+
+    parts = [float(p) for p in s.split(":")]
+    if len(parts) == 1:
+        total = parts[0]
+    elif len(parts) == 2:
+        if parts[1] >= 60:
+            raise ValueError(f"秒数不能大于等于 60：{text}")
+        total = parts[0] * 60 + parts[1]
+    else:
+        if parts[1] >= 60 or parts[2] >= 60:
+            raise ValueError(f"分或秒不能大于等于 60：{text}")
+        total = parts[0] * 3600 + parts[1] * 60 + parts[2]
+    if total < 0:
+        raise ValueError("时间不能为负数")
+    return total
+
+
+def parse_section_arg(text):
+    """
+    解析 --section 参数，格式为 "开始-结束"，例如 1:15:00-1:20:00。
+    返回 (开始秒数, 结束秒数)；格式不对抛 ValueError。
+    """
+    raw = str(text if text is not None else "").strip()
+    pieces = re.split(r"\s*-\s*", raw)
+    if len(pieces) != 2 or not pieces[0] or not pieces[1]:
+        raise ValueError("片段格式应为 开始-结束，例如 1:15:00-1:20:00")
+    start = parse_timecode(pieces[0])
+    end = parse_timecode(pieces[1])
+    if end <= start:
+        raise ValueError("片段结束时间必须晚于开始时间")
+    return start, end
+
+
+def fmt_clock(seconds):
+    """秒数 -> 人看的时刻：4500 -> 1:15:00，90 -> 1:30，5 -> 0:05。"""
+    total = int(round(float(seconds or 0)))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def fmt_tag(seconds):
+    """秒数 -> 可安全放进文件名的片段标签：4500 -> 1h15m00s。"""
+    total = int(round(float(seconds or 0)))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}h{m:02d}m{s:02d}s"
+
+
+def section_tag(start, end):
+    """片段在文件名里使用的后缀，例如 ' [片段 1h15m00s-1h20m00s]'。"""
+    return f" [片段 {fmt_tag(start)}-{fmt_tag(end)}]"
+
+
+def yt_timestamp(seconds):
+    """转成 yt-dlp --download-sections 认识的时间戳（H:MM:SS 或 H:MM:SS.mmm）。"""
+    total = float(seconds or 0)
+    h = int(total // 3600)
+    rem = total - h * 3600
+    m = int(rem // 60)
+    s = rem - m * 60
+    if abs(s - round(s)) < 1e-6:
+        return f"{h}:{m:02d}:{int(round(s)):02d}"
+    return f"{h}:{m:02d}:{s:06.3f}"
 
 
 # ============================================================
@@ -417,7 +503,7 @@ def show_parts(info, url=None):
 # 五、下载主逻辑
 # ============================================================
 
-def build_download_args(url, outdir, items, cookies_file, want_best):
+def build_download_args(url, outdir, items, cookies_file, want_best, section=None):
     """
     拼下载命令。
     格式选择（-f）是整个脚本最关键的一段：
@@ -427,6 +513,10 @@ def build_download_args(url, outdir, items, cookies_file, want_best):
                       [vcodec^=avc1] 编码必须是 H.264（Windows 自带播放器通吃）
             再用 /best 做兜底：万一没有纯视频流，就取现成的合流文件
       开 --4k 时：直接取最高画质（4K 多为 HEVC/AV1，需要系统有对应解码器）
+
+    section 不为空时（(开始秒数, 结束秒数)）：
+      加 --download-sections "*开始-结束"，yt-dlp 会让 ffmpeg 只拉取这一段，
+      不用先下完整视频再裁剪；文件名追加 [片段 1h15m00s-1h20m00s] 避免重名。
     """
     if want_best:
         fmt = "bestvideo+bestaudio/best"
@@ -440,7 +530,9 @@ def build_download_args(url, outdir, items, cookies_file, want_best):
     # 文件名模板说明：
     #   %(title)s 由 yt-dlp 替换成视频标题
     #   多P视频的标题天然带 "p01/p02" 字样，所以不会互相覆盖，模板不用特殊处理
-    name_tpl = "%(title)s.%(ext)s"
+    #   片段下载在标题后追加安全标签（不含冒号），完整版与片段版各自独立
+    suffix = section_tag(section[0], section[1]) if section else ""
+    name_tpl = "%(title)s" + suffix + ".%(ext)s"
 
     args = base_cmd() + [
         "-f", fmt,
@@ -461,6 +553,13 @@ def build_download_args(url, outdir, items, cookies_file, want_best):
     # 只有探测到了目录才传；没探测到就不传，交给 yt-dlp 自己从 PATH 找
     if FFMPEG_DIR:
         args += ["--ffmpeg-location", FFMPEG_DIR]
+
+    if section:
+        # --download-sections：只下载指定时间区间；开头的 * 表示按时间而非章节名匹配
+        args += [
+            "--download-sections",
+            f"*{yt_timestamp(section[0])}-{yt_timestamp(section[1])}",
+        ]
 
     if items:
         # --playlist-items：只下载指定的分P（对单P视频无效，无害）
@@ -493,9 +592,10 @@ def snapshot_videos(directory):
     return snap
 
 
-def download_douyin(url, outdir):
+def download_douyin(url, outdir, section=None):
     """
     抖音链接的下载流程（不走 yt-dlp，交给 douyin_dl 模块）。
+    section 不为空时（(开始秒数, 结束秒数)）只裁剪下载该片段。
     返回 (是否成功, 说明文字)，和 download_one 的返回值含义一致。
     """
     safe_print("")
@@ -514,7 +614,12 @@ def download_douyin(url, outdir):
     safe_print(f"  作者   : {info.get('uploader') or '抖音用户'}")
     if info.get("duration"):
         safe_print(f"  时长   : {fmt_duration(info['duration'])}")
-    safe_print("  画质   : 1080P 无水印（免登录）")
+    if section:
+        mid = section[1] - section[0]
+        safe_print(f"  片段   : {fmt_clock(section[0])} - {fmt_clock(section[1])}（时长 {fmt_clock(mid)}）")
+        safe_print("  画质   : 1080P 无水印（免登录，片段精确重编码）")
+    else:
+        safe_print("  画质   : 1080P 无水印（免登录）")
 
     safe_print("")
     safe_print("=" * 62)
@@ -530,7 +635,10 @@ def download_douyin(url, outdir):
             line += f"  剩余 {eta}"
         safe_print(line, end="\r", flush=True)
 
-    out = douyin_dl.download(info, outdir, progress_cb=on_progress, proxy=PROXY)
+    out = douyin_dl.download(
+        info, outdir, progress_cb=on_progress, proxy=PROXY,
+        section=section, ffmpeg_dir=FFMPEG_DIR,
+    )
     safe_print("")  # 结束进度行
 
     status = out.get("status")
@@ -551,11 +659,12 @@ def download_douyin(url, outdir):
     return False, out.get("error") or "下载失败"
 
 
-def download_one(url, outdir, cookies_file, want_best, quiet_info=False):
+def download_one(url, outdir, cookies_file, want_best, quiet_info=False, section=None):
     """
     下载单条链接的完整流程，返回 (是否成功, 说明文字)。
 
     步骤：探测 -> 展示信息 -> 选分P -> 下载 -> 比对新增文件 -> 报告结果
+    section 不为空时只下载该片段。
     """
     safe_print("")
     safe_print("=" * 62)
@@ -586,6 +695,9 @@ def download_one(url, outdir, cookies_file, want_best, quiet_info=False):
         safe_print(f"  分P    : 共 {len(entries)} 个")
     else:
         safe_print(f"  时长   : {fmt_duration(duration)}")
+    if section:
+        mid = section[1] - section[0]
+        safe_print(f"  片段   : {fmt_clock(section[0])} - {fmt_clock(section[1])}（时长 {fmt_clock(mid)}）")
 
     # 有会员专属画质时，明确告诉用户"你要的4K这次拿不到"
     free_only = not (cookies_file and os.path.isfile(cookies_file))
@@ -604,7 +716,7 @@ def download_one(url, outdir, cookies_file, want_best, quiet_info=False):
     safe_print("=" * 62)
 
     before = snapshot_videos(outdir)
-    args = build_download_args(url, outdir, items, cookies_file, want_best)
+    args = build_download_args(url, outdir, items, cookies_file, want_best, section=section)
 
     try:
         # 这里不捕获输出：让 yt-dlp 的进度条直接打在这个控制台里，
@@ -654,12 +766,19 @@ def download_one(url, outdir, cookies_file, want_best, quiet_info=False):
 def parse_argv(argv):
     """解析命令行参数（保持极简，够用就行）。"""
     global PROXY
-    opts = {"want_best": False, "outdir": None, "cookies": None, "urls": []}
+    opts = {"want_best": False, "outdir": None, "cookies": None, "section": None, "urls": []}
     i = 0
     while i < len(argv):
         a = argv[i]
         if a == "--4k":
             opts["want_best"] = True
+        elif a == "--section" and i + 1 < len(argv):
+            i += 1
+            try:
+                opts["section"] = parse_section_arg(argv[i])
+            except ValueError as exc:
+                safe_print(f"  [参数错误] --section {exc}")
+                sys.exit(2)
         elif a == "--dir" and i + 1 < len(argv):
             i += 1
             opts["outdir"] = argv[i]
@@ -702,6 +821,11 @@ def main():
     safe_print("  +----------------------------------------------------------+")
     safe_print(f"  下载目录 : {outdir}")
     safe_print(f"  画质策略 : B站 {'最高画质（需 cookies）' if opts['want_best'] else '1080P H.264（免费最优）'} / 抖音 1080P 无水印")
+    if opts["section"]:
+        s, e = opts["section"]
+        safe_print(f"  片段范围 : {fmt_clock(s)} - {fmt_clock(e)}（只下载这一段）")
+    else:
+        safe_print("  片段范围 : 完整视频（要裁剪可加 --section 1:15:00-1:20:00）")
     safe_print(f"  cookies  : {'已检测到，可解锁 B 站会员画质' if has_cookies else '无（仅影响 B 站 4K/60帧）'}")
     safe_print(f"  网络     : {('走代理 ' + PROXY) if PROXY else '直连（国内站，速度最快）'}")
     safe_print("")
@@ -737,9 +861,9 @@ def main():
 
         for url in candidates:
             if douyin_dl.is_douyin_url(url):
-                ok, _ = download_douyin(url, outdir)
+                ok, _ = download_douyin(url, outdir, section=opts["section"])
             elif re.search(r"(bilibili\.com|b23\.tv|bili2233\.cn)", url, re.I):
-                ok, _ = download_one(url, outdir, cookies_file, opts["want_best"])
+                ok, _ = download_one(url, outdir, cookies_file, opts["want_best"], section=opts["section"])
             else:
                 safe_print(f"  [跳过] 不像 B 站或抖音链接：{url}")
                 continue

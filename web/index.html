@@ -281,6 +281,61 @@ body{
 }
 .meta i{ font-style:normal; color:#CFC6B4; }
 
+/* 片段下载：起止时间输入 */
+.clip-box{
+  margin-top:16px;
+  padding:13px 14px 12px;
+  border:1px dashed var(--line-2);
+  border-radius:12px;
+  background:#fff;
+}
+.clip-head{
+  display:flex;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:8px;
+}
+.clip-title{
+  font-size:12px;
+  color:var(--ink-2);
+  letter-spacing:.04em;
+}
+.clip-inputs{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  margin-top:10px;
+}
+.clip-inputs input{
+  flex:1;
+  min-width:0;
+  height:38px;
+  padding:0 12px;
+  font-family:var(--sans);
+  font-size:12.5px;
+  color:var(--ink);
+  background:#FDFBF7;
+  border:1.5px solid var(--line-2);
+  border-radius:9px;
+  outline:none;
+  transition:border-color .16s ease, box-shadow .16s ease;
+}
+.clip-inputs input::placeholder{ color:#B5AC9B; }
+.clip-inputs input:focus{
+  border-color:var(--accent);
+  box-shadow:0 0 0 3px rgba(176,82,58,.10);
+}
+.clip-sep{ flex:none; color:var(--muted); font-size:12px; }
+.clip-tip{
+  margin-top:8px;
+  font-size:11.5px;
+  line-height:1.55;
+  color:var(--muted);
+  letter-spacing:.01em;
+}
+.clip-tip.ok{ color:var(--ok); }
+.clip-tip.bad{ color:var(--err); }
+
 /* 分P选择区 */
 .parts{ margin-top:16px; }
 .parts-head{
@@ -587,6 +642,19 @@ body{
           <span id="rDuration"></span>
         </div>
 
+        <div class="clip-box">
+          <div class="clip-head">
+            <span class="clip-title">片段下载（可选）</span>
+            <span class="hint">留空则下载完整视频</span>
+          </div>
+          <div class="clip-inputs">
+            <input id="clipStart" type="text" spellcheck="false" autocomplete="off" placeholder="开始 · 如 1:15:00">
+            <span class="clip-sep">—</span>
+            <input id="clipEnd" type="text" spellcheck="false" autocomplete="off" placeholder="结束 · 如 1:20:00">
+          </div>
+          <div class="clip-tip" id="clipTip">支持 1:15:00 / 15:00 / 90，精确到秒</div>
+        </div>
+
         <div class="parts" id="partsBox" hidden>
           <div class="parts-head">
             <span id="partsLabel">分 P</span>
@@ -650,8 +718,80 @@ let parsed = null;         // 最近一次解析结果
 let selectedParts = new Set();  // 多P时选中的序号
 let wantBest = false;      // 是否请求最高画质（需cookies）
 let hasCookies = false;    // 服务端是否检测到 cookies.txt
+let clipRange = null;      // 片段下载范围 [开始秒, 结束秒]，null 表示完整视频
 let lastJobs = [];
 const jobEls = new Map();  // jobId -> 卡片元素
+
+/* ---------- 时间点工具（片段下载用） ---------- */
+// 把用户输入的时间文本解析成秒数；支持 1:15:00 / 15:00 / 90（可带小数）
+// 留空返回 null，格式不对返回 NaN
+function parseTimecode(text) {
+  let s = String(text || "").trim().replace(/：/g, ":").replace(/,/g, ".");
+  if (!s) return null;
+  if (!/^\d+(?:\.\d+)?(?::\d{1,2}(?:\.\d+)?){0,2}$/.test(s)) return NaN;
+  const p = s.split(":").map(Number);
+  if (p.length === 1) return p[0];
+  if (p.length === 2) return p[1] >= 60 ? NaN : p[0] * 60 + p[1];
+  if (p[1] >= 60 || p[2] >= 60) return NaN;
+  return p[0] * 3600 + p[1] * 60 + p[2];
+}
+
+// 秒数 -> 人看的时刻：4500 -> 1:15:00，90 -> 1:30
+function fmtClock(sec) {
+  const t = Math.round(Number(sec) || 0);
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h ? h + ":" + pad(m) + ":" + pad(s) : m + ":" + pad(s);
+}
+
+// 校验片段输入框，更新提示文字；返回 { ok, range }
+function readClip() {
+  const sRaw = $("clipStart").value.trim();
+  const eRaw = $("clipEnd").value.trim();
+  const tip = $("clipTip");
+  const setTip = (text, cls) => {
+    tip.textContent = text;
+    tip.className = "clip-tip" + (cls ? " " + cls : "");
+  };
+  if (!sRaw && !eRaw) {
+    clipRange = null;
+    setTip("支持 1:15:00 / 15:00 / 90，精确到秒", "");
+    return { ok: true, range: null };
+  }
+  if (!sRaw || !eRaw) {
+    clipRange = null;
+    setTip("开始和结束时间要一起填", "bad");
+    return { ok: false, range: null };
+  }
+  const s = parseTimecode(sRaw), e = parseTimecode(eRaw);
+  if (Number.isNaN(s) || Number.isNaN(e)) {
+    clipRange = null;
+    setTip("时间格式不对：支持 1:15:00 / 15:00 / 90", "bad");
+    return { ok: false, range: null };
+  }
+  if (e <= s) {
+    clipRange = null;
+    setTip("结束时间要晚于开始时间", "bad");
+    return { ok: false, range: null };
+  }
+  if (parsed && parsed.duration_sec && s >= parsed.duration_sec) {
+    clipRange = null;
+    setTip("开始时间超过了视频时长（" + fmtClock(parsed.duration_sec) + "）", "bad");
+    return { ok: false, range: null };
+  }
+  clipRange = [s, e];
+  setTip("将只下载 " + fmtClock(s) + " – " + fmtClock(e) + "（时长 " + fmtClock(e - s) + "）", "ok");
+  return { ok: true, range: clipRange };
+}
+
+function resetClip() {
+  $("clipStart").value = "";
+  $("clipEnd").value = "";
+  clipRange = null;
+  const tip = $("clipTip");
+  tip.textContent = "支持 1:15:00 / 15:00 / 90，精确到秒";
+  tip.className = "clip-tip";
+}
 
 /* ---------- 小工具 ---------- */
 async function api(path, body) {
@@ -701,6 +841,7 @@ async function doParse() {
     parsed = res.data;
     hasCookies = !!parsed.cookies;
     selectedParts = new Set(parsed.parts.map(p => p.index)); // 多P默认全选
+    resetClip();
     // 抖音固定无水印 1080P，不需要画质选择；B 站有 cookies 时默认给最高画质
     if (parsed.platform === "douyin") {
       wantBest = false;
@@ -794,6 +935,8 @@ $("btnParse").addEventListener("click", doParse);
 $("urlInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") doParse();
 });
+$("clipStart").addEventListener("input", readClip);
+$("clipEnd").addEventListener("input", readClip);
 
 $("selAll").addEventListener("click", () => {
   if (!parsed) return;
@@ -810,26 +953,34 @@ $("selNone").addEventListener("click", () => {
 /* ---------- 创建下载任务 ---------- */
 $("btnDownload").addEventListener("click", async () => {
   if (!parsed) return;
+  // 片段输入有误就拦下来，并保持按钮可用让用户改
+  const clip = readClip();
+  if (!clip.ok) { toast($("clipTip").textContent); return; }
+
   const btn = $("btnDownload");
   btn.disabled = true;
+
+  const range = clip.range;
+  const segLabel = range ? " · 片段 " + fmtClock(range[0]) + "–" + fmtClock(range[1]) : "";
+  const clipFields = range ? { start_sec: range[0], end_sec: range[1] } : {};
 
   const reqs = [];
   if (parsed.is_playlist) {
     for (const idx of [...selectedParts].sort((a, b) => a - b)) {
       const part = parsed.parts.find(p => p.index === idx);
-      reqs.push({
+      reqs.push(Object.assign({
         url: parsed.url, items: String(idx),
-        title: parsed.title + " · P" + idx,
+        title: parsed.title + " · P" + idx + segLabel,
         best: wantBest,
         platform: parsed.platform || "bilibili",
-      });
+      }, clipFields));
     }
   } else {
-    reqs.push({
-      url: parsed.url, items: "", title: parsed.title,
+    reqs.push(Object.assign({
+      url: parsed.url, items: "", title: parsed.title + segLabel,
       best: parsed.platform === "douyin" ? false : wantBest,
       platform: parsed.platform || "bilibili",
-    });
+    }, clipFields));
   }
 
   try {
@@ -916,6 +1067,10 @@ function updateJobCard(card, job) {
     add("", "同名文件已存在，已跳过");
   } else if (job.status === "error") {
     add("err", job.error || "未知错误");
+  }
+  // 片段任务在状态信息后标注范围，便于区分同一视频的多个片段
+  if (job.start_sec != null && job.end_sec != null) {
+    add("", "片段 " + fmtClock(job.start_sec) + "–" + fmtClock(job.end_sec));
   }
   openBtn.hidden = job.status !== "done";
 }

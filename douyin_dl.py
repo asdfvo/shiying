@@ -25,6 +25,9 @@
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -353,7 +356,162 @@ def fmt_eta(seconds):
     return f"{m}:{s:02d}"
 
 
-def download(info, outdir, progress_cb=None, proxy=""):
+def _clip_tag(seconds):
+    """秒数 -> 可安全放进文件名的片段标签：4500 -> 1h15m00s。"""
+    total = int(round(float(seconds or 0)))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}h{m:02d}m{s:02d}s"
+
+
+def clip_suffix(start, end):
+    """片段文件名后缀，例如 ' [片段 1h15m00s-1h20m00s]'。"""
+    return f" [片段 {_clip_tag(start)}-{_clip_tag(end)}]"
+
+
+def find_ffmpeg(ffmpeg_dir=""):
+    """寻找 ffmpeg 可执行文件，找不到返回空字符串。"""
+    exe_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    candidates = []
+    if ffmpeg_dir:
+        candidates.append(os.path.join(ffmpeg_dir, exe_name))
+    env_dir = os.environ.get("BILI_FFMPEG_DIR", "").strip()
+    if env_dir:
+        candidates.append(os.path.join(env_dir, exe_name))
+    found = shutil.which("ffmpeg")
+    if found:
+        candidates.append(found)
+    # 便携布局：脚本同目录 ffmpeg/ 或 Python 解释器同目录 ffmpeg/
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ffmpeg", exe_name))
+    candidates.append(os.path.join(os.path.dirname(sys.executable), "ffmpeg", exe_name))
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return ""
+
+
+def _download_section_ffmpeg(info, outdir, filename, target, tmp_path, start, end, progress_cb, proxy, ffmpeg_dir):
+    """
+    用 ffmpeg 只下载并裁剪指定片段：
+      -ss 开始时间 -t 片段时长 放在 -i 之前：先按字节范围跳到目标位置再读，
+      只拉取片段附近的数据，不会把整条视频下完；
+      重新编码（libx264 + aac）保证起止时间精确到帧，不会像 -c copy 那样
+      被关键帧拉偏几秒（实测 5 秒片段用 -c copy 会变成 7.3 秒）。
+    返回和 download() 一致的 dict。
+    """
+    ffmpeg = find_ffmpeg(ffmpeg_dir)
+    if not ffmpeg:
+        return {"status": "error", "error": "找不到 ffmpeg，无法裁剪视频片段（请安装 ffmpeg 或放到项目 ffmpeg 目录）"}
+
+    duration = end - start
+    urls = list(info.get("play_urls") or [])
+    if info.get("play_url") and info["play_url"] not in urls:
+        urls.insert(0, info["play_url"])
+    if not urls:
+        return {"status": "error", "error": "没有可用的播放地址"}
+
+    # 子进程环境：默认清掉代理环境变量强制直连，避免失效的 clash 端口把 ffmpeg 卡住
+    env = os.environ.copy()
+    if proxy:
+        env["http_proxy"] = env["https_proxy"] = proxy
+    else:
+        for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            env.pop(key, None)
+
+    # Windows 下从 pythonw 启动时不要弹出黑色控制台窗口
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    last_error = "裁剪下载失败"
+
+    for url in urls:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+        cmd = [
+            ffmpeg,
+            "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-user_agent", MOBILE_UA,
+            "-ss", f"{start:.3f}",
+            "-t", f"{duration:.3f}",
+            "-i", url,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart",
+            "-progress", "pipe:1", "-nostats",
+            "-y", tmp_path,
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+                creationflags=creationflags,
+            )
+        except Exception as exc:
+            last_error = f"启动 ffmpeg 失败：{exc}"
+            continue
+
+        out_time = 0.0
+        speed_val = 0.0
+        last_cb = 0.0
+        err_lines = []
+
+        for raw in iter(proc.stdout.readline, b""):
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            if line.startswith("out_time_us="):
+                try:
+                    out_time = max(0.0, int(line.split("=", 1)[1]) / 1_000_000.0)
+                except ValueError:
+                    pass
+            elif line.startswith("out_time_ms=") and out_time <= 0:
+                # 老版本 ffmpeg 只有 out_time_ms（实际单位也是微秒）
+                try:
+                    out_time = max(0.0, int(line.split("=", 1)[1]) / 1_000_000.0)
+                except ValueError:
+                    pass
+            elif line.startswith("speed="):
+                val = line.split("=", 1)[1].strip()
+                if val.endswith("x"):
+                    try:
+                        speed_val = float(val[:-1])
+                    except ValueError:
+                        pass
+            elif line.startswith("progress="):
+                now = time.time()
+                if progress_cb and now - last_cb >= 0.4:
+                    pct = min(100.0, out_time * 100.0 / duration) if duration > 0 else 0.0
+                    speed_text = f"{speed_val:.1f}x" if speed_val > 0 else ""
+                    eta_text = fmt_eta(max(0.0, duration - out_time) / speed_val) if speed_val > 0 else ""
+                    progress_cb(pct, speed_text, eta_text)
+                    last_cb = now
+            elif "=" not in line:
+                # ffmpeg 的错误输出一般没有 '='（如 HTTP error 403），收集起来供失败提示
+                err_lines.append(line)
+
+        rc = proc.wait()
+        if rc == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0:
+            os.replace(tmp_path, target)
+            if progress_cb:
+                progress_cb(100.0, "", "")
+            return {"status": "done", "filename": filename, "size": os.path.getsize(target)}
+
+        detail = err_lines[-1] if err_lines else f"ffmpeg 返回错误码 {rc}"
+        last_error = f"裁剪下载失败：{detail}"
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    return {"status": "error", "error": last_error}
+
+
+def download(info, outdir, progress_cb=None, proxy="", section=None, ffmpeg_dir=""):
     """
     把解析好的视频下载到 outdir。
 
@@ -362,6 +520,8 @@ def download(info, outdir, progress_cb=None, proxy=""):
         outdir        下载目录
         progress_cb   进度回调 progress_cb(percent, speed_text, eta_text)
         proxy         可选代理地址（默认直连）
+        section       可选 (开始秒数, 结束秒数)；给定时只下载并裁剪这一段
+        ffmpeg_dir    可选 ffmpeg 所在目录（裁剪片段时用）
 
     返回：
         {"status": "done", "filename": ..., "size": ...}
@@ -374,6 +534,12 @@ def download(info, outdir, progress_cb=None, proxy=""):
         return {"status": "error", "error": f"无法创建下载目录：{exc}"}
 
     filename = info.get("filename") or f"抖音视频_{info.get('id', '')}.mp4"
+    if section:
+        start, end = float(section[0]), float(section[1])
+        if end <= start:
+            return {"status": "error", "error": "片段结束时间必须晚于开始时间"}
+        stem = filename[:-4] if filename.lower().endswith(".mp4") else filename
+        filename = stem + clip_suffix(start, end) + ".mp4"
     target = os.path.join(outdir, filename)
 
     # 同名文件已存在就跳过，和 yt-dlp 的 --no-overwrites 行为保持一致
@@ -384,7 +550,14 @@ def download(info, outdir, progress_cb=None, proxy=""):
             size = 0
         return {"status": "skipped", "filename": filename, "size": size}
 
-    tmp_path = target + ".part"
+    tmp_path = target + ".part" if not section else target + ".part.mp4"
+    if section:
+        return _download_section_ffmpeg(
+            info, outdir, filename, target, tmp_path,
+            float(section[0]), float(section[1]),
+            progress_cb, proxy, ffmpeg_dir,
+        )
+
     opener = _make_opener(proxy)
     urls = list(info.get("play_urls") or [])
     if info.get("play_url") and info["play_url"] not in urls:

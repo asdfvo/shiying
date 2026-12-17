@@ -93,6 +93,8 @@ def job_public(job):
         "size": job["size"],
         "size_text": core.human_size(job["size"]) if job["size"] else "",
         "error": job["error"],
+        "start_sec": job.get("start_sec"),
+        "end_sec": job.get("end_sec"),
         "created": job["created"],
     }
 
@@ -129,6 +131,7 @@ def api_parse(payload):
                 "title": info.get("title") or "（无标题）",
                 "uploader": info.get("uploader") or "抖音用户",
                 "duration": core.fmt_duration(info.get("duration")) if info.get("duration") else "",
+                "duration_sec": info.get("duration") or None,
                 "is_playlist": False,
                 "parts": [],
                 "cookies": cookies_ready(),
@@ -165,6 +168,7 @@ def api_parse(payload):
             "title": main_title,
             "uploader": info.get("uploader") or info.get("channel") or "未知UP主",
             "duration": core.fmt_duration(info.get("duration")) if info.get("duration") else "",
+            "duration_sec": info.get("duration") or None,
             "is_playlist": len(parts) > 1,
             "parts": parts,
             "cookies": cookies_ready(),
@@ -188,6 +192,21 @@ def api_create_job(payload):
     best = bool(payload.get("best"))
     platform = payload.get("platform") or ("douyin" if douyin_dl.is_douyin_url(url) else "bilibili")
 
+    # 片段下载：开始 / 结束时间（秒），两者要么都传，要么都不传
+    raw_start = payload.get("start_sec")
+    raw_end = payload.get("end_sec")
+    start_sec = end_sec = None
+    if raw_start not in (None, "") or raw_end not in (None, ""):
+        if raw_start in (None, "") or raw_end in (None, ""):
+            return {"ok": False, "error": "片段下载需要同时提供开始时间和结束时间"}
+        try:
+            start_sec = float(raw_start)
+            end_sec = float(raw_end)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "片段时间的格式不对"}
+        if start_sec < 0 or end_sec <= start_sec:
+            return {"ok": False, "error": "片段结束时间必须晚于开始时间"}
+
     jid = uuid.uuid4().hex[:10]
     job = {
         "id": jid,
@@ -196,6 +215,8 @@ def api_create_job(payload):
         "items": str(items) if items not in (None, "") else "",
         "title": title,
         "best": best,
+        "start_sec": start_sec,
+        "end_sec": end_sec,
         "status": "queued",     # queued / downloading / merging / done / skipped / error
         "progress": 0.0,
         "speed": "",
@@ -240,11 +261,21 @@ def build_job_cmd(job):
         "--merge-output-format", "mp4",
         "--windows-filenames",
         "--no-overwrites",
-        "-o", os.path.join(OUTDIR, "%(title)s.%(ext)s"),
     ]
+    # 片段下载：标题后追加安全标签，完整版与片段版各自独立不覆盖
+    suffix = ""
+    if job.get("start_sec") is not None and job.get("end_sec") is not None:
+        suffix = core.section_tag(job["start_sec"], job["end_sec"])
+    cmd += ["-o", os.path.join(OUTDIR, "%(title)s" + suffix + ".%(ext)s")]
     # 只有探测到 ffmpeg 目录才传 --ffmpeg-location；否则让 yt-dlp 自己从 PATH 找
     if core.FFMPEG_DIR:
         cmd += ["--ffmpeg-location", core.FFMPEG_DIR]
+    if job.get("start_sec") is not None and job.get("end_sec") is not None:
+        # --download-sections 让 yt-dlp 用 ffmpeg 只拉取指定区间，不用先下完整视频
+        cmd += [
+            "--download-sections",
+            f"*{core.yt_timestamp(job['start_sec'])}-{core.yt_timestamp(job['end_sec'])}",
+        ]
     if job["items"]:
         cmd += ["--playlist-items", job["items"]]
     if cookies_ready():
@@ -285,10 +316,18 @@ def run_douyin_job(jid, job):
         update_job(jid, status="error", phase="失败", error=info["__error__"], speed="", eta="")
         return
 
-    def on_progress(pct, speed, eta):
-        update_job(jid, phase="下载视频", progress=max(0.0, min(100.0, pct)), speed=speed, eta=eta)
+    section = None
+    if job.get("start_sec") is not None and job.get("end_sec") is not None:
+        section = (job["start_sec"], job["end_sec"])
+    phase_text = "裁剪片段" if section else "下载视频"
 
-    out = douyin_dl.download(info, OUTDIR, progress_cb=on_progress)
+    def on_progress(pct, speed, eta):
+        update_job(jid, phase=phase_text, progress=max(0.0, min(100.0, pct)), speed=speed, eta=eta)
+
+    out = douyin_dl.download(
+        info, OUTDIR, progress_cb=on_progress,
+        section=section, ffmpeg_dir=core.FFMPEG_DIR,
+    )
     status = out.get("status")
 
     if status == "done":
@@ -335,7 +374,8 @@ def run_job(jid):
         run_douyin_job(jid, job)
         return
 
-    update_job(jid, status="downloading", phase="准备中", progress=0.0)
+    has_section = job.get("start_sec") is not None and job.get("end_sec") is not None
+    update_job(jid, status="downloading", phase="下载片段" if has_section else "准备中", progress=0.0)
 
     # 下载前给下载目录拍快照：完成后靠差集判断这次新增了哪个文件
     before = core.snapshot_videos(OUTDIR)
@@ -367,9 +407,13 @@ def run_job(jid):
             continue
 
         if "Destination:" in line:
-            # 目标文件名里带 .m4a 的是音轨流，其余（.fXXXX.mp4）是视频流
-            phase = "下载音轨" if line.lower().endswith(".m4a") else "下载视频"
-            update_job(jid, phase=phase)
+            if has_section:
+                # 分段下载时 yt-dlp 走 ffmpeg 下载器，阶段统一显示"下载片段"
+                update_job(jid, phase="下载片段")
+            else:
+                # 目标文件名里带 .m4a 的是音轨流，其余（.fXXXX.mp4）是视频流
+                phase = "下载音轨" if line.lower().endswith(".m4a") else "下载视频"
+                update_job(jid, phase=phase)
         elif "[Merger]" in line:
             update_job(jid, status="merging", phase="合并音视频", progress=100.0)
         elif line.upper().startswith("ERROR:"):
