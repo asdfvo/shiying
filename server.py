@@ -16,7 +16,8 @@
     GET  /               前端页面
     GET  /api/state      当前所有任务 + 下载目录 + cookies 状态
     POST /api/parse      解析链接（标题、UP主、分P清单）
-    POST /api/jobs       创建下载任务（一个分P = 一个任务）
+    POST /api/jobs       创建下载任务（kind=video 下载视频 / kind=mp3 提取音频转 MP3）
+    POST /api/mp3-local  上传本地视频文件并转为 MP3（请求体是文件原始字节）
     POST /api/open       打开下载目录（资源管理器）
     POST /api/clear      清除已结束的任务
     POST /api/exit       退出服务
@@ -32,13 +33,15 @@ import json
 import os
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 # ------------------------------------------------------------
 # 让服务端能直接 import 之前的命令行版主程序，复用探测/命名/桌面路径等逻辑
@@ -49,6 +52,7 @@ if BASE_DIR not in sys.path:
 
 import bili_dl as core  # noqa: E402
 import douyin_dl  # noqa: E402
+import mp3_convert  # noqa: E402
 
 HOST = "127.0.0.1"
 PORT = 8737
@@ -81,6 +85,7 @@ def job_public(job):
     """给前端看的任务字段（去掉内部字段，补上易读的大小）。"""
     return {
         "id": job["id"],
+        "kind": job.get("kind", "video"),   # video=下载视频 / mp3=转 MP3
         "url": job["url"],
         "title": job["title"],
         "items": job["items"],
@@ -191,6 +196,12 @@ def api_create_job(payload):
     title = payload.get("title") or "视频"
     best = bool(payload.get("best"))
     platform = payload.get("platform") or ("douyin" if douyin_dl.is_douyin_url(url) else "bilibili")
+    # kind: video=下载视频（默认），mp3=只提取音频并转成 MP3
+    kind = (payload.get("kind") or "video").strip().lower()
+    if kind not in ("video", "mp3"):
+        return {"ok": False, "error": "不支持的转换类型"}
+    if kind == "mp3" and not title.endswith(" · MP3"):
+        title += " · MP3"    # 在队列卡片上直接标明这是转 MP3 的任务
 
     # 片段下载：开始 / 结束时间（秒），两者要么都传，要么都不传
     raw_start = payload.get("start_sec")
@@ -211,6 +222,7 @@ def api_create_job(payload):
     job = {
         "id": jid,
         "url": url,
+        "kind": kind,
         "platform": platform,
         "items": str(items) if items not in (None, "") else "",
         "title": title,
@@ -369,6 +381,16 @@ def run_job(jid):
     if not job:
         return
 
+    # 转 MP3 任务：按来源分三条路（本地文件 / 抖音 / B 站）
+    if job.get("kind") == "mp3":
+        if job.get("platform") == "local":
+            run_local_mp3_job(jid, job)
+        elif job.get("platform") == "douyin":
+            run_douyin_mp3_job(jid, job)
+        else:
+            run_bili_mp3_job(jid, job)
+        return
+
     # 抖音走独立分支：不经过 yt-dlp，直接请求分享页拿无水印直链再流式下载
     if job.get("platform") == "douyin":
         run_douyin_job(jid, job)
@@ -452,6 +474,240 @@ def run_job(jid):
             speed="",
             eta="",
         )
+
+
+# ------------------------------------------------------------
+# 二·五、视频转 MP3
+# ------------------------------------------------------------
+
+def snapshot_mp3(directory):
+    """给目录里的 .mp3 文件拍快照（名字 -> 大小），用来判断这次转换到底产出了什么。"""
+    snap = {}
+    try:
+        for name in os.listdir(directory):
+            if name.lower().endswith(".mp3"):
+                try:
+                    snap[name] = os.path.getsize(os.path.join(directory, name))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return snap
+
+
+def build_mp3_cmd(job):
+    """
+    给 B 站视频拼「直接转 MP3」的 yt-dlp 命令。
+
+    关键参数：
+      -f bestaudio/best     只取音频流，不下载视频画面，省带宽也快
+      -x --audio-format mp3 下载完交给 ffmpeg 抽取并转码为 MP3
+      --audio-quality 0     最高音质（VBR 约 245kbps）
+      --download-sections   选了片段时只拉取该区间，再转成 MP3
+    """
+    cmd = core.base_cmd() + [
+        "--newline",
+        "--progress-template",
+        "download:" + PROGRESS_PREFIX
+        + "%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+        "-f", "bestaudio/best",
+        "-x",
+        "--audio-format", "mp3",
+        "--audio-quality", "0",
+        "--windows-filenames",
+        "--no-overwrites",
+    ]
+    suffix = ""
+    if job.get("start_sec") is not None and job.get("end_sec") is not None:
+        suffix = core.section_tag(job["start_sec"], job["end_sec"])
+    cmd += ["-o", os.path.join(OUTDIR, "%(title)s" + suffix + ".%(ext)s")]
+    if core.FFMPEG_DIR:
+        cmd += ["--ffmpeg-location", core.FFMPEG_DIR]
+    if job.get("start_sec") is not None and job.get("end_sec") is not None:
+        cmd += [
+            "--download-sections",
+            f"*{core.yt_timestamp(job['start_sec'])}-{core.yt_timestamp(job['end_sec'])}",
+        ]
+    if job.get("items"):
+        cmd += ["--playlist-items", job["items"]]
+    if cookies_ready():
+        cmd += ["--cookies", COOKIES_FILE]
+    cmd.append(job["url"])
+    return cmd
+
+
+def run_bili_mp3_job(jid, job):
+    """B 站转 MP3：yt-dlp 只下音频并直接转成 mp3。"""
+    has_section = job.get("start_sec") is not None and job.get("end_sec") is not None
+    update_job(jid, status="downloading", phase="下载音频", progress=0.0)
+
+    before = snapshot_mp3(OUTDIR)
+    cmd = build_mp3_cmd(job)
+    err_line = ""
+
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except Exception as exc:
+        update_job(jid, status="error", phase="失败", error=f"启动下载器失败：{exc}")
+        return
+
+    for raw in iter(proc.stdout.readline, b""):
+        line = core.decode_output(raw).strip()
+        if not line:
+            continue
+        if line.startswith(PROGRESS_PREFIX):
+            percent, speed, eta = parse_progress_line(line)
+            fields = {"speed": speed, "eta": eta}
+            if percent is not None:
+                fields["progress"] = max(0.0, min(100.0, percent))
+            update_job(jid, **fields)
+        elif "Destination:" in line:
+            update_job(jid, phase="下载音频")
+        elif "[ExtractAudio]" in line:
+            # 下载完开始调用 ffmpeg 转码；前端对 mp3 任务把 merging 显示为「转换中」
+            update_job(jid, status="merging", phase="转换为 MP3", progress=100.0, speed="", eta="")
+        elif line.upper().startswith("ERROR:"):
+            err_line = line[6:].strip()
+
+    rc = proc.wait()
+    after = snapshot_mp3(OUTDIR)
+    new_files = sorted(name for name in after if name not in before)
+
+    if new_files:
+        name = new_files[0]
+        update_job(jid, status="done", progress=100.0, phase="已完成",
+                   filename=name, size=after.get(name, 0), speed="", eta="")
+    elif rc == 0:
+        # 正常退出但没有新文件：同名 mp3 已存在，yt-dlp 按 --no-overwrites 跳过了
+        update_job(jid, status="skipped", phase="已跳过", speed="", eta="")
+    else:
+        update_job(jid, status="error", phase="失败",
+                   error=err_line or f"转换器返回错误码 {rc}", speed="", eta="")
+
+
+def run_douyin_mp3_job(jid, job):
+    """
+    抖音转 MP3：
+    1. 抖音直链需要特定请求头，交给 douyin_dl 先把视频（或选定片段）下到临时目录；
+    2. 再用 ffmpeg 抽音轨转成 MP3 放到下载目录；
+    3. 无论成功失败都清理临时目录。
+    进度分配：下载占 0~60%，转码占 60~100%。
+    """
+    update_job(jid, status="downloading", phase="解析中", progress=0.0)
+    info = douyin_dl.probe(job["url"])
+    if "__error__" in info:
+        update_job(jid, status="error", phase="失败", error=info["__error__"], speed="", eta="")
+        return
+
+    section = None
+    if job.get("start_sec") is not None and job.get("end_sec") is not None:
+        section = (job["start_sec"], job["end_sec"])
+
+    tmpdir = tempfile.mkdtemp(prefix="shiying_dy_")
+    try:
+        def on_dl(pct, speed, eta):
+            update_job(jid, status="downloading", phase="下载音频",
+                       progress=max(0.0, min(100.0, pct)) * 0.6, speed=speed, eta=eta)
+
+        out = douyin_dl.download(info, tmpdir, progress_cb=on_dl,
+                                 section=section, ffmpeg_dir=core.FFMPEG_DIR)
+        if out.get("status") != "done":
+            update_job(jid, status="error", phase="失败",
+                       error=out.get("error") or "下载音频失败", speed="", eta="")
+            return
+
+        src_name = out.get("filename", "")
+        src_path = os.path.join(tmpdir, src_name)
+        # 文件名：把 .mp4 换成 .mp3（片段后缀 [片段 ...] 会原样保留）
+        stem = src_name[:-4] if src_name.lower().endswith(".mp4") else os.path.splitext(src_name)[0]
+        mp3_name = stem + ".mp3"
+        dst = os.path.join(OUTDIR, mp3_name)
+
+        if os.path.isfile(dst):
+            update_job(jid, status="skipped", phase="已跳过", filename=mp3_name,
+                       size=os.path.getsize(dst), speed="", eta="")
+            return
+
+        update_job(jid, status="downloading", phase="转换为 MP3", progress=60.0, speed="", eta="")
+
+        def on_conv(pct, speed, eta):
+            update_job(jid, status="downloading", phase="转换为 MP3",
+                       progress=60.0 + max(0.0, min(100.0, pct)) * 0.4, speed=speed, eta="")
+
+        res = mp3_convert.extract_audio(src_path, dst, progress_cb=on_conv, ffmpeg_dir=core.FFMPEG_DIR)
+        if res.get("status") == "done":
+            update_job(jid, status="done", progress=100.0, phase="已完成",
+                       filename=mp3_name, size=res.get("size", 0), speed="", eta="")
+        else:
+            update_job(jid, status="error", phase="失败",
+                       error=res.get("error") or "转换为 MP3 失败", speed="", eta="")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def run_local_mp3_job(jid, job):
+    """本地视频转 MP3：源文件是用户上传到临时目录的文件，转完清理掉。"""
+    src = job.get("local_path") or ""
+    name = os.path.basename(src)
+    stem = os.path.splitext(name)[0]
+    out_name = stem + ".mp3"
+    dst = os.path.join(OUTDIR, out_name)
+    try:
+        update_job(jid, status="downloading", phase="转换为 MP3", progress=0.0)
+
+        if os.path.isfile(dst):
+            update_job(jid, status="skipped", phase="已跳过", filename=out_name,
+                       size=os.path.getsize(dst), speed="", eta="")
+            return
+
+        def on_conv(pct, speed, eta):
+            update_job(jid, status="downloading", phase="转换为 MP3",
+                       progress=max(0.0, min(100.0, pct)), speed=speed, eta="")
+
+        res = mp3_convert.extract_audio(src, dst, progress_cb=on_conv, ffmpeg_dir=core.FFMPEG_DIR)
+        if res.get("status") == "done":
+            update_job(jid, status="done", progress=100.0, phase="已完成",
+                       filename=out_name, size=res.get("size", 0), speed="", eta="")
+        else:
+            update_job(jid, status="error", phase="失败",
+                       error=res.get("error") or "转换为 MP3 失败", speed="", eta="")
+    finally:
+        # 上传的临时目录用完就删，不在磁盘上留副本
+        tmpdir = job.get("local_dir") or ""
+        if tmpdir and os.path.isdir(tmpdir):
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def create_local_mp3_job(filename, local_path, local_dir):
+    """给上传好的本地文件创建一个转 MP3 任务并放进队列。"""
+    jid = uuid.uuid4().hex[:10]
+    job = {
+        "id": jid,
+        "url": "",
+        "kind": "mp3",
+        "platform": "local",
+        "items": "",
+        "title": f"{filename} → MP3",
+        "best": False,
+        "start_sec": None,
+        "end_sec": None,
+        "local_path": local_path,
+        "local_dir": local_dir,
+        "status": "queued",
+        "progress": 0.0,
+        "speed": "",
+        "eta": "",
+        "phase": "排队中",
+        "filename": "",
+        "size": 0,
+        "error": "",
+        "created": time.time(),
+    }
+    with LOCK:
+        JOBS[jid] = job
+        JOB_ORDER.append(jid)
+    TASK_QUEUE.put(jid)
+    return jid
 
 
 def worker_loop():
@@ -556,8 +812,65 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._json({"ok": False, "error": "not found"}, 404)
 
     # ---------- POST ----------
+    def _handle_local_mp3(self):
+        """
+        接收本地视频上传（请求体是文件原始字节，文件名放在 X-File-Name 头里），
+        边收边写入临时目录；收完立刻建一个转 MP3 任务，前端照常轮询任务状态。
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            self._json({"ok": False, "error": "没有收到文件内容"})
+            return
+        if length > 20 * 1024 * 1024 * 1024:
+            self._json({"ok": False, "error": "文件太大（上限 20GB）"})
+            return
+
+        # 从请求头取文件名（前端用 encodeURIComponent 编码，这里解回中文）
+        raw_name = unquote(self.headers.get("X-File-Name") or "").strip().strip('"')
+        # 只保留文件名本身，去掉任何路径成分和非法字符
+        filename = os.path.basename(raw_name.replace("\\", "/")).strip()
+        filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", filename) or "video.mp4"
+        if len(filename) > 120:
+            stem, ext = os.path.splitext(filename)
+            filename = stem[:100] + ext
+
+        tmpdir = tempfile.mkdtemp(prefix="shiying_up_")
+        local_path = os.path.join(tmpdir, filename)
+        remaining = length
+        try:
+            with open(local_path, "wb") as f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+        except Exception as exc:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            self._json({"ok": False, "error": f"接收文件失败：{exc}"})
+            return
+
+        if remaining > 0:
+            # 浏览器中途断开 / 网络中断，传了一半的文件不能拿去转码
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            self._json({"ok": False, "error": "上传中断，文件不完整"})
+            return
+
+        try:
+            os.makedirs(OUTDIR, exist_ok=True)
+        except OSError:
+            pass
+        jid = create_local_mp3_job(filename, local_path, tmpdir)
+        self._json({"ok": True, "id": jid})
+
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/mp3-local":
+            self._handle_local_mp3()
+            return
         try:
             length = int(self.headers.get("Content-Length") or 0)
             payload = json.loads(self.rfile.read(length) or b"{}")

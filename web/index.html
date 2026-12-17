@@ -185,9 +185,19 @@ body{
   min-width:0;
   width:auto;
   margin-top:0;
-  padding:0 12px;
-  font-size:13.5px;
-  letter-spacing:.04em;
+  padding:0 8px;
+  font-size:13px;
+  letter-spacing:.03em;
+}
+/* 转 MP3 按钮：用青瓷色描边，和下载视频的朱砂主按钮区分开 */
+.btn.outline.mp3{
+  color:var(--jade);
+  border-color:rgba(62,111,104,.45);
+}
+.btn.outline.mp3:hover:not(:disabled){
+  color:#2C554F;
+  border-color:var(--jade);
+  background:var(--jade-soft);
 }
 .btn.outline{
   height:46px;
@@ -230,6 +240,62 @@ body{
   transition:color .15s ease;
 }
 .link:hover{ color:var(--accent); }
+
+/* ---------------- 左栏容器：主面板 + 本地转 MP3 面板 ---------------- */
+.col-left{
+  display:flex;
+  flex-direction:column;
+  gap:24px;
+  min-width:0;
+}
+
+/* 本地视频转 MP3：拖拽 / 点击上传区 */
+.dropzone{
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  gap:5px;
+  min-height:148px;
+  padding:20px 16px;
+  text-align:center;
+  border:1.5px dashed var(--line-2);
+  border-radius:14px;
+  background:#fff;
+  cursor:pointer;
+  transition:border-color .16s ease, background .16s ease, transform .16s ease;
+  user-select:none;
+}
+.dropzone:hover{ border-color:rgba(176,82,58,.55); background:#FFFDF9; }
+.dropzone.over{
+  border-color:var(--accent);
+  background:var(--accent-soft);
+  transform:translateY(-1px);
+}
+.dropzone.busy{ pointer-events:none; opacity:.78; }
+.dz-icon{
+  width:38px; height:38px;
+  border-radius:50%;
+  display:grid; place-items:center;
+  background:var(--accent-soft);
+  color:var(--accent-2);
+  font-size:18px;
+  line-height:1;
+  margin-bottom:4px;
+}
+.dropzone.over .dz-icon{ background:var(--accent); color:#FFF7EC; }
+.dz-main{
+  font-size:13px;
+  color:var(--ink);
+  letter-spacing:.02em;
+  word-break:break-all;
+}
+.dz-sub{
+  font-size:11.5px;
+  color:var(--muted);
+  letter-spacing:.01em;
+  word-break:break-all;
+}
 
 /* ---------------- 输入区 ---------------- */
 .input-wrap{ display:flex; gap:10px; }
@@ -676,7 +742,8 @@ body{
 
   <main class="grid">
 
-    <!-- 左栏：解析与新建下载 -->
+    <!-- 左栏：解析与新建下载 + 本地视频转 MP3 -->
+    <div class="col-left">
     <section class="panel">
       <div class="panel-head">
         <h2>新建下载</h2>
@@ -753,9 +820,26 @@ body{
         <div class="download-row">
           <button class="btn accent" id="btnDownload">开始下载</button>
           <button class="btn outline" id="btnFullDownload" title="忽略片段选择，直接下载完整视频">下载完整视频</button>
+          <button class="btn outline mp3" id="btnMp3" title="只提取音频转成 MP3（按当前片段选择；默认整段）">转为 MP3</button>
         </div>
       </div>
     </section>
+
+    <!-- 本地视频转 MP3：拖入或点击选择本机视频文件 -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>本地视频转 MP3</h2>
+        <span class="hint">拖入或点击选择</span>
+      </div>
+      <label class="dropzone" id="dropzone" for="localFile">
+        <input type="file" id="localFile" hidden
+               accept="video/*,audio/*,.mp4,.mkv,.mov,.avi,.flv,.webm,.m4v,.ts,.wmv,.mp3,.m4a,.wav,.flac,.aac,.ogg">
+        <span class="dz-icon">♪</span>
+        <span class="dz-main" id="dzMain">把视频拖到这里，或点击选择文件</span>
+        <span class="dz-sub" id="dzSub">抽取音轨编码为高品质 MP3，保存到下载目录</span>
+      </label>
+    </section>
+    </div>
 
     <!-- 右栏：任务队列 -->
     <section class="panel">
@@ -1068,17 +1152,20 @@ function renderResult() {
 function updateDownloadBtn() {
   const btn = $("btnDownload");
   const btnFull = $("btnFullDownload");
+  const btnMp3 = $("btnMp3");
   if (parsed && parsed.is_playlist) {
     btn.textContent = selectedParts.size
       ? "开始下载 · 已选 " + selectedParts.size + " 项"
       : "请至少选择一个分 P";
     btn.disabled = selectedParts.size === 0;
-    // 完整视频按钮同样依赖已选的分 P（多 P 视频下会下载所有选中的分 P）
+    // 完整视频 / 转 MP3 按钮同样依赖已选的分 P（多 P 视频下会处理所有选中的分 P）
     btnFull.disabled = selectedParts.size === 0;
+    btnMp3.disabled = selectedParts.size === 0;
   } else {
     btn.textContent = "开始下载";
     btn.disabled = !parsed;
     btnFull.disabled = !parsed;
+    btnMp3.disabled = !parsed;
   }
 }
 
@@ -1124,13 +1211,18 @@ $("selNone").addEventListener("click", () => {
 });
 
 /* ---------- 创建下载任务 ---------- */
-// 把任务加入队列。range 为 [开始秒, 结束秒] 时只下片段，传 null 则下载完整视频。
-async function submitJobs(range) {
+// 把任务加入队列。
+//   range 为 [开始秒, 结束秒] 时只处理片段，传 null 则处理完整视频；
+//   kind 为 "video"（默认，下载视频）或 "mp3"（只提取音频转 MP3）。
+async function submitJobs(range, kind) {
   if (!parsed) return;
+  kind = kind || "video";
   const btn = $("btnDownload");
   const btnFull = $("btnFullDownload");
+  const btnMp3 = $("btnMp3");
   btn.disabled = true;
   btnFull.disabled = true;
+  btnMp3.disabled = true;
 
   const segLabel = range ? " · 片段 " + fmtClock(range[0]) + "–" + fmtClock(range[1]) : "";
   const clipFields = range ? { start_sec: range[0], end_sec: range[1] } : {};
@@ -1144,6 +1236,7 @@ async function submitJobs(range) {
         title: parsed.title + " · P" + idx + segLabel,
         best: wantBest,
         platform: parsed.platform || "bilibili",
+        kind: kind,
       }, clipFields));
     }
   } else {
@@ -1151,12 +1244,17 @@ async function submitJobs(range) {
       url: parsed.url, items: "", title: parsed.title + segLabel,
       best: parsed.platform === "douyin" ? false : wantBest,
       platform: parsed.platform || "bilibili",
+      kind: kind,
     }, clipFields));
   }
 
   try {
     for (const r of reqs) await api("/api/jobs", r);
-    toast(reqs.length > 1 ? "已加入队列 · " + reqs.length + " 个分 P" : "已加入队列");
+    if (kind === "mp3") {
+      toast(reqs.length > 1 ? "已加入队列 · 转为 MP3（" + reqs.length + " 个分 P）" : "已加入队列 · 转为 MP3");
+    } else {
+      toast(reqs.length > 1 ? "已加入队列 · " + reqs.length + " 个分 P" : "已加入队列");
+    }
     // 清空左侧，准备下一条
     $("result").hidden = true;
     $("urlInput").value = "";
@@ -1175,13 +1273,21 @@ $("btnDownload").addEventListener("click", async () => {
   // 重新读一遍下拉框（防止有漏掉的联动），不合法就拦下来
   const clip = refreshClip();
   if (!clip.ok) { toast($("clipTip").textContent); return; }
-  submitJobs(clip.range);
+  submitJobs(clip.range, "video");
 });
 
 // 次按钮：忽略片段下拉框，直接下载完整视频（多 P 时下载所有选中的分 P）
 $("btnFullDownload").addEventListener("click", async () => {
   if (!parsed) return;
-  submitJobs(null);
+  submitJobs(null, "video");
+});
+
+// 转为 MP3：只提取音频（同样按当前片段选择，默认整段视频）
+$("btnMp3").addEventListener("click", async () => {
+  if (!parsed) return;
+  const clip = refreshClip();
+  if (!clip.ok) { toast($("clipTip").textContent); return; }
+  submitJobs(clip.range, "mp3");
 });
 
 /* ---------- 任务队列渲染 ---------- */
@@ -1209,13 +1315,19 @@ const STATUS_TEXT = {
   queued: "排队中", downloading: "下载中", merging: "合并中",
   done: "已完成", skipped: "已跳过", error: "失败",
 };
+// 转 MP3 任务的状态文案：下载中 / 转码中都叫「转换中」
+const STATUS_TEXT_MP3 = {
+  queued: "排队中", downloading: "转换中", merging: "转换中",
+  done: "已完成", skipped: "已跳过", error: "失败",
+};
 
 function updateJobCard(card, job) {
+  const isMp3 = job.kind === "mp3";
   card.querySelector(".job-title").textContent = job.title;
 
   const pill = card.querySelector(".pill");
   pill.className = "pill " + job.status;
-  pill.textContent = STATUS_TEXT[job.status] || job.status;
+  pill.textContent = (isMp3 ? STATUS_TEXT_MP3 : STATUS_TEXT)[job.status] || job.status;
 
   const bar = card.querySelector(".bar i");
   const pct = job.status === "done" || job.status === "merging" ? 100
@@ -1240,12 +1352,18 @@ function updateJobCard(card, job) {
   if (job.status === "queued") {
     add("", "等待前面的任务完成");
   } else if (job.status === "downloading") {
-    add("", pct.toFixed(1) + "%");
-    if (job.speed) add("", job.speed);
-    if (job.eta) add("", "剩余 " + job.eta);
-    if (!job.speed && !job.eta) add("", job.phase || "连接中…");
+    if (isMp3) {
+      if (job.phase) add("", job.phase);
+      add("", pct.toFixed(1) + "%");
+      if (job.speed) add("", job.speed);
+    } else {
+      add("", pct.toFixed(1) + "%");
+      if (job.speed) add("", job.speed);
+      if (job.eta) add("", "剩余 " + job.eta);
+      if (!job.speed && !job.eta) add("", job.phase || "连接中…");
+    }
   } else if (job.status === "merging") {
-    add("", "正在合并音视频…");
+    add("", isMp3 ? "正在转换为 MP3…" : "正在合并音视频…");
   } else if (job.status === "done") {
     add("okfile", job.filename);
     if (job.size_text) add("", job.size_text);
@@ -1317,6 +1435,68 @@ async function poll() {
 
 const pollTimer = setInterval(poll, 600);
 poll();
+
+/* ---------- 本地视频转 MP3（拖拽 / 点击选择 → 上传 → 服务端队列里转换） ---------- */
+const dz = $("dropzone");
+const fileInput = $("localFile");
+const DZ_MAIN = "把视频拖到这里，或点击选择文件";
+const DZ_SUB = "抽取音轨编码为高品质 MP3，保存到下载目录";
+
+function resetDropzone() {
+  dz.classList.remove("busy", "over");
+  $("dzMain").textContent = DZ_MAIN;
+  $("dzSub").textContent = DZ_SUB;
+  fileInput.value = "";
+}
+
+// 用 XMLHttpRequest 上传（fetch 拿不到上传进度）；请求体是文件原始字节，文件名放在头里
+function uploadLocalFile(file) {
+  if (!file) return;
+  if (!file.size) { toast("这个文件是空的"); return; }
+  dz.classList.add("busy");
+  $("dzMain").textContent = "上传中 0%";
+  $("dzSub").textContent = file.name;
+
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/mp3-local");
+  xhr.setRequestHeader("X-File-Name", encodeURIComponent(file.name));
+  xhr.setRequestHeader("Content-Type", "application/octet-stream");
+  xhr.upload.onprogress = (e) => {
+    if (!e.lengthComputable) return;
+    const pct = Math.round(e.loaded / e.total * 100);
+    $("dzMain").textContent = pct >= 100 ? "上传完成，准备转换…" : "上传中 " + pct + "%";
+  };
+  xhr.onload = () => {
+    let res = {};
+    try { res = JSON.parse(xhr.responseText); } catch (err) {}
+    if (res.ok) {
+      toast("已加入队列 · 正在转换为 MP3");
+      poll();
+    } else {
+      toast(res.error || "上传失败");
+    }
+    resetDropzone();
+  };
+  xhr.onerror = () => {
+    toast("上传失败，服务可能已退出");
+    resetDropzone();
+  };
+  xhr.send(file);
+}
+
+fileInput.addEventListener("change", () => uploadLocalFile(fileInput.files[0]));
+["dragenter", "dragover"].forEach(ev => dz.addEventListener(ev, (e) => {
+  e.preventDefault();
+  dz.classList.add("over");
+}));
+["dragleave", "drop"].forEach(ev => dz.addEventListener(ev, (e) => {
+  e.preventDefault();
+  dz.classList.remove("over");
+}));
+dz.addEventListener("drop", (e) => {
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) uploadLocalFile(f);
+});
 
 /* ---------- 顶栏与底栏按钮 ---------- */
 $("btnOpenDir").addEventListener("click", async () => {
