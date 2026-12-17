@@ -15,3 +15,6 @@ icon_src/_work/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# op-live 运行时状态
+op-live/state.json
