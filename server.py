@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-拾影 · B站视频下载器 —— 本地服务端
-=====================================
+拾影 · B站 / 抖音视频下载器 —— 本地服务端
+=========================================
 
 它是什么：
     一个只监听本机 127.0.0.1:8737 的小 HTTP 服务，给前端网页提供 JSON 接口，
@@ -48,6 +48,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 import bili_dl as core  # noqa: E402
+import douyin_dl  # noqa: E402
 
 HOST = "127.0.0.1"
 PORT = 8737
@@ -110,12 +111,33 @@ def update_job(jid, **fields):
 # ------------------------------------------------------------
 
 def api_parse(payload):
-    """POST /api/parse：探测视频信息，返回给前端渲染解析卡片。"""
+    """POST /api/parse：探测视频信息，返回给前端渲染解析卡片（支持 B 站与抖音）。"""
     url = (payload.get("url") or "").strip().strip('"').strip("'")
     if not url:
-        return {"ok": False, "error": "先粘贴一个 B 站链接"}
+        return {"ok": False, "error": "先粘贴一个 B 站或抖音链接"}
+
+    # ---- 抖音分支：支持整段分享文案 ----
+    if douyin_dl.is_douyin_url(url) or "douyin.com" in url.lower():
+        info = douyin_dl.probe(url)
+        if "__error__" in info:
+            return {"ok": False, "error": info["__error__"]}
+        return {
+            "ok": True,
+            "data": {
+                # 返回规范化的视频页地址，创建任务时服务端会重新解析一次拿最新直链
+                "url": info["page_url"],
+                "title": info.get("title") or "（无标题）",
+                "uploader": info.get("uploader") or "抖音用户",
+                "duration": core.fmt_duration(info.get("duration")) if info.get("duration") else "",
+                "is_playlist": False,
+                "parts": [],
+                "cookies": cookies_ready(),
+                "platform": "douyin",
+            },
+        }
+
     if not re.search(r"(bilibili\.com|b23\.tv|bili2233\.cn)", url, re.I):
-        return {"ok": False, "error": "这看起来不是 B 站链接"}
+        return {"ok": False, "error": "这看起来不是 B 站或抖音链接"}
 
     info = core.probe(url)
     if "__error__" in info:
@@ -146,6 +168,7 @@ def api_parse(payload):
             "is_playlist": len(parts) > 1,
             "parts": parts,
             "cookies": cookies_ready(),
+            "platform": "bilibili",
         },
     }
 
@@ -163,11 +186,13 @@ def api_create_job(payload):
     items = payload.get("items")           # 例如 "2"（分P序号），单P视频传 None
     title = payload.get("title") or "视频"
     best = bool(payload.get("best"))
+    platform = payload.get("platform") or ("douyin" if douyin_dl.is_douyin_url(url) else "bilibili")
 
     jid = uuid.uuid4().hex[:10]
     job = {
         "id": jid,
         "url": url,
+        "platform": platform,
         "items": str(items) if items not in (None, "") else "",
         "title": title,
         "best": best,
@@ -246,11 +271,68 @@ def parse_progress_line(line):
     return percent, speed, eta
 
 
+def run_douyin_job(jid, job):
+    """
+    执行抖音下载任务：
+    1. 重新解析一次链接拿最新播放直链（分享页里的地址有有效期）；
+    2. 调 douyin_dl.download 边下边报进度；
+    3. 把结果写回任务状态。
+    """
+    update_job(jid, status="downloading", phase="解析中", progress=0.0)
+
+    info = douyin_dl.probe(job["url"])
+    if "__error__" in info:
+        update_job(jid, status="error", phase="失败", error=info["__error__"], speed="", eta="")
+        return
+
+    def on_progress(pct, speed, eta):
+        update_job(jid, phase="下载视频", progress=max(0.0, min(100.0, pct)), speed=speed, eta=eta)
+
+    out = douyin_dl.download(info, OUTDIR, progress_cb=on_progress)
+    status = out.get("status")
+
+    if status == "done":
+        update_job(
+            jid,
+            status="done",
+            progress=100.0,
+            phase="已完成",
+            filename=out.get("filename", ""),
+            size=out.get("size", 0),
+            speed="",
+            eta="",
+        )
+    elif status == "skipped":
+        update_job(
+            jid,
+            status="skipped",
+            phase="已跳过",
+            filename=out.get("filename", ""),
+            size=out.get("size", 0),
+            speed="",
+            eta="",
+        )
+    else:
+        update_job(
+            jid,
+            status="error",
+            phase="失败",
+            error=out.get("error") or "下载失败",
+            speed="",
+            eta="",
+        )
+
+
 def run_job(jid):
     """工作线程里真正执行一个下载任务。"""
     with LOCK:
         job = dict(JOBS.get(jid) or {})
     if not job:
+        return
+
+    # 抖音走独立分支：不经过 yt-dlp，直接请求分享页拿无水印直链再流式下载
+    if job.get("platform") == "douyin":
+        run_douyin_job(jid, job)
         return
 
     update_job(jid, status="downloading", phase="准备中", progress=0.0)

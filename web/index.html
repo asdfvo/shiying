@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>拾影 · B站视频下载</title>
+<title>拾影 · B站 / 抖音视频下载</title>
 <link rel="icon" type="image/svg+xml" href="/icon.svg">
 <link rel="icon" type="image/x-icon" href="/favicon.ico">
 <style>
@@ -549,7 +549,7 @@ body{
       <img class="seal" src="/icon.svg" alt="拾影图标">
       <div>
         <h1>拾影</h1>
-        <p>Bilibili Video · Local Downloader</p>
+        <p>Bilibili &amp; Douyin · Local Downloader</p>
       </div>
     </div>
     <button class="ghost" id="btnOpenDir">打开下载目录</button>
@@ -566,12 +566,12 @@ body{
 
       <div class="input-wrap">
         <input class="url-input" id="urlInput" type="text" spellcheck="false"
-               autocomplete="off" placeholder="https://www.bilibili.com/video/BV…">
+               autocomplete="off" placeholder="粘贴 B 站链接，或抖音链接 / 分享文案">
         <button class="btn primary" id="btnParse">解析</button>
       </div>
 
       <div class="composer-hint">
-        <span>支持单 P 与多 P 视频</span>
+        <span>支持 B 站单 P / 多 P 与抖音无水印 1080P</span>
         <i>·</i>
         <span id="cookieState" class="cookie-off">正在读取状态…</span>
       </div>
@@ -598,7 +598,7 @@ body{
           <div class="parts-list" id="partsList"></div>
         </div>
 
-        <div class="seg-row">
+        <div class="seg-row" id="qualityRow">
           <div class="seg" id="qualitySeg">
             <button data-best="0" class="on">1080P · 标准</button>
             <button data-best="1" title="需要登录 Cookie（cookies.txt）">最高画质 · 需登录</button>
@@ -621,7 +621,7 @@ body{
       <div class="empty" id="empty">
         <div class="empty-mark">影</div>
         <p>还没有下载任务</p>
-        <span>在左侧粘贴一个 B 站链接开始</span>
+        <span>在左侧粘贴一个 B 站或抖音链接开始</span>
       </div>
     </section>
 
@@ -681,11 +681,13 @@ function showError(text) {
 
 /* ---------- 解析链接 ---------- */
 async function doParse() {
-  // 从输入里抠出链接（用户可能连带标题文字一起复制）
+  // 从输入里抠出链接（用户可能整段粘贴抖音分享文案或带标题的文字）
   const raw = $("urlInput").value.trim();
   const m = raw.match(/https?:\/\/[^\s]+/) || raw.match(/BV[0-9A-Za-z]{10}/);
-  if (!m) { showError("先粘贴一个 B 站视频链接"); return; }
-  const url = m[0].startsWith("BV") ? "https://www.bilibili.com/video/" + m[0] : m[0];
+  if (!m) { showError("先粘贴一个 B 站或抖音链接"); return; }
+  let url = m[0].startsWith("BV") ? "https://www.bilibili.com/video/" + m[0] : m[0];
+  // 分享文案里链接末尾可能粘着标点，清掉再发给服务端
+  url = url.replace(/[.,;:!?)\]}>，。；：！？）】》"']+$/, "");
 
   showError("");
   const btn = $("btnParse");
@@ -699,8 +701,12 @@ async function doParse() {
     parsed = res.data;
     hasCookies = !!parsed.cookies;
     selectedParts = new Set(parsed.parts.map(p => p.index)); // 多P默认全选
-    // 有 cookies 且用户没手动改过，默认给最高画质
-    if (hasCookies) { wantBest = true; }
+    // 抖音固定无水印 1080P，不需要画质选择；B 站有 cookies 时默认给最高画质
+    if (parsed.platform === "douyin") {
+      wantBest = false;
+    } else if (hasCookies) {
+      wantBest = true;
+    }
     syncQualitySeg();
     renderResult();
   } catch (e) {
@@ -744,6 +750,8 @@ function renderResult() {
     partsBox.hidden = true;
   }
 
+  // 抖音没有画质可选（固定无水印 1080P），隐藏画质选择行
+  $("qualityRow").hidden = parsed.platform === "douyin";
   syncQualitySeg();
   updateDownloadBtn();
   $("result").hidden = false;
@@ -813,10 +821,15 @@ $("btnDownload").addEventListener("click", async () => {
         url: parsed.url, items: String(idx),
         title: parsed.title + " · P" + idx,
         best: wantBest,
+        platform: parsed.platform || "bilibili",
       });
     }
   } else {
-    reqs.push({ url: parsed.url, items: "", title: parsed.title, best: wantBest });
+    reqs.push({
+      url: parsed.url, items: "", title: parsed.title,
+      best: parsed.platform === "douyin" ? false : wantBest,
+      platform: parsed.platform || "bilibili",
+    });
   }
 
   try {

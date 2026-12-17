@@ -1,16 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-B站视频一键下载器（交互式）
-=========================
+拾影 · B站 / 抖音视频下载器（交互式 CLI）
+=========================================
 
 用法：
     - 直接双击同目录的 bili-dl.bat（推荐）
     - 或命令行：python bili_dl.py [选项]
 
+支持的链接：
+    - B 站：bilibili.com/video/...、b23.tv/...（交给 yt-dlp 处理）
+    - 抖音：www.douyin.com/video/<ID>、v.douyin.com/... 短链，
+            可以整段粘贴 App 里的分享文案（由内置 douyin_dl 处理）
+
 选项：
-    --4k              尝试取最高画质（4K/60帧），需要大会员 cookies 才有效
+    --4k              尝试取最高画质（4K/60帧），需要大会员 cookies 才有效（仅 B 站）
     --dir <目录>      改下载目录（默认：系统桌面）
-    --cookies <文件>  指定 cookies.txt（默认自动查找脚本目录下的 cookies.txt）
+    --cookies <文件>  指定 cookies.txt（默认自动查找脚本目录下的 cookies.txt，仅 B 站）
     --proxy <地址>    走指定代理，例如 http://127.0.0.1:7890（默认直连）
 
 设计要点（为什么这么写）：
@@ -20,6 +25,8 @@ B站视频一键下载器（交互式）
        多P视频也能秒回（否则 yt-dlp 会把每个分P的格式全解析一遍，非常慢）。
     3. 判断"下载出没出文件"用下载前后目录文件集合做差集，比解析日志稳。
     4. 输出全部只用 GBK 能编码的字符，避免中文 Windows 控制台报 UnicodeEncodeError。
+    5. 抖音不走 yt-dlp（原生提取器要签名 Cookie），而是解析移动端分享页
+       iesdouyin.com/share/video/<ID>/ 里的 _ROUTER_DATA，免登录拿无水印 1080P。
 """
 
 import os
@@ -28,6 +35,9 @@ import sys
 import json
 import shutil
 import subprocess
+
+# 抖音解析/下载模块（同目录，纯标准库实现）
+import douyin_dl
 
 # ============================================================
 # 一、固定参数
@@ -483,6 +493,64 @@ def snapshot_videos(directory):
     return snap
 
 
+def download_douyin(url, outdir):
+    """
+    抖音链接的下载流程（不走 yt-dlp，交给 douyin_dl 模块）。
+    返回 (是否成功, 说明文字)，和 download_one 的返回值含义一致。
+    """
+    safe_print("")
+    safe_print("=" * 62)
+    safe_print("  正在解析抖音链接...")
+    safe_print("=" * 62)
+
+    info = douyin_dl.probe(url, proxy=PROXY)
+    if "__error__" in info:
+        safe_print(f"  [失败] {info['__error__']}")
+        return False, info["__error__"]
+
+    title = info.get("title") or "（无标题）"
+    safe_print("")
+    safe_print(f"  标题   : {title}")
+    safe_print(f"  作者   : {info.get('uploader') or '抖音用户'}")
+    if info.get("duration"):
+        safe_print(f"  时长   : {fmt_duration(info['duration'])}")
+    safe_print("  画质   : 1080P 无水印（免登录）")
+
+    safe_print("")
+    safe_print("=" * 62)
+    safe_print(f"  开始下载 -> {outdir}")
+    safe_print("=" * 62)
+
+    # 进度回调：抖音模块每 0.4 秒最多回调一次，这里用 \r 原地刷新一行
+    def on_progress(pct, speed, eta):
+        line = f"  下载中 {pct:5.1f}%"
+        if speed:
+            line += f"  {speed}"
+        if eta:
+            line += f"  剩余 {eta}"
+        safe_print(line, end="\r", flush=True)
+
+    out = douyin_dl.download(info, outdir, progress_cb=on_progress, proxy=PROXY)
+    safe_print("")  # 结束进度行
+
+    status = out.get("status")
+    if status == "done":
+        safe_print("-" * 62)
+        safe_print(f"  [完成] {out.get('filename')}")
+        safe_print(f"         大小 {human_size(out.get('size') or 0)}")
+        safe_print("-" * 62)
+        return True, "成功"
+    if status == "skipped":
+        safe_print("")
+        safe_print("  [跳过] 没有产生新文件 —— 同名文件已经在下载目录里了。")
+        safe_print("         如果想重新下载，请先删除旧文件再试。")
+        return True, "已存在，跳过"
+
+    safe_print("")
+    safe_print(f"  [失败] {out.get('error') or '下载失败'}")
+    return False, out.get("error") or "下载失败"
+
+
 def download_one(url, outdir, cookies_file, want_best, quiet_info=False):
     """
     下载单条链接的完整流程，返回 (是否成功, 说明文字)。
@@ -630,15 +698,15 @@ def main():
 
     safe_print("")
     safe_print("  +----------------------------------------------------------+")
-    safe_print("  |            B 站视频下载器  -  1080P 自动合并 mp4          |")
+    safe_print("  |      拾影 · B 站 / 抖音视频下载器  -  1080P 自动合并 mp4     |")
     safe_print("  +----------------------------------------------------------+")
     safe_print(f"  下载目录 : {outdir}")
-    safe_print(f"  画质策略 : {'最高画质（需 cookies）' if opts['want_best'] else '1080P H.264（免费最优）'}")
-    safe_print(f"  cookies  : {'已检测到，可解锁会员画质' if has_cookies else '无（4K/60帧 拿不到）'}")
-    safe_print(f"  网络     : {('走代理 ' + PROXY) if PROXY else '直连（B站国内站，速度最快）'}")
+    safe_print(f"  画质策略 : B站 {'最高画质（需 cookies）' if opts['want_best'] else '1080P H.264（免费最优）'} / 抖音 1080P 无水印")
+    safe_print(f"  cookies  : {'已检测到，可解锁 B 站会员画质' if has_cookies else '无（仅影响 B 站 4K/60帧）'}")
+    safe_print(f"  网络     : {('走代理 ' + PROXY) if PROXY else '直连（国内站，速度最快）'}")
     safe_print("")
-    safe_print("  粘贴链接后按回车即可，支持一次贴多条（用空格隔开）。")
-    safe_print("  输入 q 退出。")
+    safe_print("  粘贴 B 站 / 抖音链接后按回车即可；抖音可整段粘贴 App 分享文案。")
+    safe_print("  支持一次贴多条（用空格隔开）。输入 q 退出。")
     safe_print("")
 
     # 命令行里直接带了链接：先处理它们，再进交互
@@ -661,14 +729,20 @@ def main():
         if raw.lower() in ("q", "quit", "exit", "退出"):
             break
 
-        # 一条输入里可能贴了多个链接，按空白切开分别处理
-        candidates = [make_html_url(u) for u in re.split(r"[\s,，]+", raw) if u.strip()]
+        # 先从整段输入里抠出所有 http(s) 链接（抖音分享文案里链接前后常带文字）
+        candidates = douyin_dl.extract_urls(raw)
+        if not candidates:
+            # 没找到链接就按旧逻辑按空白/逗号切开，兼容直接贴 BV 号之类的情况
+            candidates = [make_html_url(u) for u in re.split(r"[\s,，]+", raw) if u.strip()]
 
         for url in candidates:
-            if not re.search(r"(bilibili\.com|b23\.tv|bili2233\.cn)", url, re.I):
-                safe_print(f"  [跳过] 不像 B 站链接：{url}")
+            if douyin_dl.is_douyin_url(url):
+                ok, _ = download_douyin(url, outdir)
+            elif re.search(r"(bilibili\.com|b23\.tv|bili2233\.cn)", url, re.I):
+                ok, _ = download_one(url, outdir, cookies_file, opts["want_best"])
+            else:
+                safe_print(f"  [跳过] 不像 B 站或抖音链接：{url}")
                 continue
-            ok, _ = download_one(url, outdir, cookies_file, opts["want_best"])
             if ok:
                 total_ok += 1
             else:
