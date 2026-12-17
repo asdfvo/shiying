@@ -300,54 +300,67 @@ body{
   color:var(--ink-2);
   letter-spacing:.04em;
 }
-.clip-inputs{
+.clip-rows{
   display:flex;
-  align-items:flex-end;
-  gap:10px;
+  flex-direction:column;
+  gap:8px;
   margin-top:10px;
 }
-.clip-field{
+.clip-row{
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+.clip-row-label{
+  flex:none;
+  width:26px;
+  font-size:11.5px;
+  letter-spacing:.06em;
+  color:var(--ink-2);
+}
+.clip-hms{
   flex:1;
   min-width:0;
   display:flex;
-  flex-direction:column;
-  gap:5px;
+  align-items:center;
+  gap:4px;
 }
-.clip-label{
-  font-size:10.5px;
-  letter-spacing:.12em;
-  color:var(--muted);
-  padding-left:2px;
-}
-.clip-inputs select{
-  width:100%;
+.clip-hms select{
+  flex:1;
   min-width:0;
-  height:38px;
-  padding:0 30px 0 12px;
+  height:36px;
+  padding:0 20px 0 8px;
   font-family:var(--sans);
   font-size:12.5px;
+  font-variant-numeric:tabular-nums;
   color:var(--ink);
   background-color:#FDFBF7;
   /* 自绘下拉箭头，盖掉浏览器默认样式，跟宣纸配色统一 */
   background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238B8272' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   background-repeat:no-repeat;
-  background-position:right 11px center;
-  background-size:10px 6px;
+  background-position:right 7px center;
+  background-size:9px 5px;
   border:1.5px solid var(--line-2);
-  border-radius:9px;
+  border-radius:8px;
   outline:none;
   appearance:none;
   -webkit-appearance:none;
   cursor:pointer;
   transition:border-color .16s ease, box-shadow .16s ease;
 }
-.clip-inputs select:hover{ border-color:rgba(176,82,58,.45); }
-.clip-inputs select:focus{
+.clip-hms select:hover{ border-color:rgba(176,82,58,.45); }
+.clip-hms select:focus{
   border-color:var(--accent);
   box-shadow:0 0 0 3px rgba(176,82,58,.10);
 }
-.clip-inputs select option{ color:var(--ink); background:#fff; }
-.clip-sep{ flex:none; color:var(--muted); font-size:12px; padding-bottom:11px; }
+.clip-hms select option{ color:var(--ink); background:#fff; }
+.clip-hms em{
+  flex:none;
+  font-style:normal;
+  font-size:10.5px;
+  color:var(--muted);
+  padding-right:2px;
+}
 .clip-tip{
   margin-top:8px;
   font-size:11.5px;
@@ -669,16 +682,23 @@ body{
             <span class="clip-title">片段下载（可选）</span>
             <span class="hint">默认完整视频</span>
           </div>
-          <div class="clip-inputs">
-            <label class="clip-field">
-              <span class="clip-label">开始时间</span>
-              <select id="clipStart" aria-label="片段开始时间"></select>
-            </label>
-            <span class="clip-sep">—</span>
-            <label class="clip-field">
-              <span class="clip-label">结束时间</span>
-              <select id="clipEnd" aria-label="片段结束时间"></select>
-            </label>
+          <div class="clip-rows">
+            <div class="clip-row">
+              <span class="clip-row-label">开始</span>
+              <div class="clip-hms">
+                <select id="clipStartH" aria-label="开始小时"></select><em>时</em>
+                <select id="clipStartM" aria-label="开始分钟"></select><em>分</em>
+                <select id="clipStartS" aria-label="开始秒"></select><em>秒</em>
+              </div>
+            </div>
+            <div class="clip-row">
+              <span class="clip-row-label">结束</span>
+              <div class="clip-hms">
+                <select id="clipEndH" aria-label="结束小时"></select><em>时</em>
+                <select id="clipEndM" aria-label="结束分钟"></select><em>分</em>
+                <select id="clipEndS" aria-label="结束秒"></select><em>秒</em>
+              </div>
+            </div>
           </div>
           <div class="clip-tip" id="clipTip">正在等待解析结果…</div>
         </div>
@@ -759,62 +779,93 @@ function fmtClock(sec) {
   return h ? h + ":" + pad(m) + ":" + pad(s) : m + ":" + pad(s);
 }
 
-// 下拉框的时间步进：按视频时长自动选粒度。
-// 原因：2 小时的视频如果逐秒给选项，每个下拉框会有 7200 项，既卡又没法选；
-// 所以短视频给秒级精度，长视频退到分钟级，够用且下拉列表不爆炸。
-function clipStepFor(dur) {
-  if (dur <= 120) return 1;      // 2 分钟以内：逐秒
-  if (dur <= 600) return 5;      // 10 分钟以内：每 5 秒
-  if (dur <= 1800) return 10;    // 30 分钟以内：每 10 秒
-  if (dur <= 3600) return 30;    // 1 小时以内：每 30 秒
-  return 60;                     // 更长：每分钟
+// 解析视频时长（秒，四舍五入到整数）；未知时按 1 小时兜底
+function clipDuration() {
+  const raw = parsed && Number(parsed.duration_sec);
+  return Math.max(1, Math.round(raw > 0 ? raw : 3600));
 }
 
-// 生成全部可选时间点（秒）：按步进递增，并补上视频真实结尾
-// （结尾通常不是步进的整数倍，比如 5:31 的视频按 5 秒走会停在 5:30，要再补 331）
-function clipPoints(dur, step) {
-  const pts = [];
-  for (let t = 0; t < dur; t += step) pts.push(t);
-  pts.push(dur);
-  return pts;
+// 一组时间允许到达的最大秒数：开始最晚只能到结尾前一秒，结束最晚到结尾
+function clipMaxTime(isStart) {
+  const dur = clipDuration();
+  return isStart ? Math.max(0, dur - 1) : dur;
 }
 
-// 用解析到的时长重建两个下拉框；默认「开始=0:00，结束=结尾」，即完整视频
+// 给一个下拉框填 00、01、…、max，并尽量保留原来的选择（超出上限就收到上限）
+function fillSelect(sel, max, current) {
+  const val = Math.min(Math.max(0, Number(current) || 0), max);
+  sel.innerHTML = "";
+  for (let i = 0; i <= max; i++) {
+    const o = document.createElement("option");
+    o.value = String(i);
+    o.textContent = String(i).padStart(2, "0");
+    sel.appendChild(o);
+  }
+  sel.value = String(val);
+}
+
+// 按当前选中的时/分重建一组下拉框（级联限制）：
+//   「时」视频有几小时就列到几，不足 1 小时只有 0；
+//   「分」正常 00-59，但选到视频最后一个小时时只列到视频结束的分钟；
+//   「秒」正常 00-59，但选到视频最后一分钟时只列到视频结束的秒数。
+// wantH / wantM / wantS 是希望保留的选择，超出新范围会自动收到上限。
+function cascadeGroup(prefix, isStart, wantH, wantM, wantS) {
+  const maxTime = clipMaxTime(isStart);
+  const lastH = Math.floor(maxTime / 3600);
+  const lastM = Math.floor((maxTime % 3600) / 60);
+  const lastS = maxTime % 60;
+  const selH = $(prefix + "H"), selM = $(prefix + "M"), selS = $(prefix + "S");
+
+  // 小时：0 .. 视频的小时数
+  fillSelect(selH, lastH, wantH);
+  const h = Number(selH.value);
+
+  // 分钟：在最后一个小时里只到视频结束的分钟，其他小时是 0-59
+  const maxM = h === lastH ? lastM : 59;
+  fillSelect(selM, maxM, wantM);
+  const m = Number(selM.value);
+
+  // 秒：在最后一分钟里只到视频结束的秒数，其他分钟是 0-59
+  const maxS = (h === lastH && m === lastM) ? lastS : 59;
+  fillSelect(selS, maxS, wantS);
+}
+
+// 由同一组的三个下拉框拼出总秒数，prefix 传 "clipStart" 或 "clipEnd"
+function getHms(prefix) {
+  return Number($(prefix + "H").value) * 3600
+       + Number($(prefix + "M").value) * 60
+       + Number($(prefix + "S").value);
+}
+
+// 把总秒数写进一组下拉框（会同步重建级联选项）
+function setGroupTotal(prefix, isStart, total) {
+  const t = Math.max(0, Math.min(total, clipMaxTime(isStart)));
+  cascadeGroup(prefix, isStart, Math.floor(t / 3600), Math.floor((t % 3600) / 60), t % 60);
+}
+
+// 用解析到的时长重建六个下拉框；默认「开始 00:00:00，结束 = 视频结尾」，即完整视频
 function buildClipOptions() {
-  const startSel = $("clipStart");
-  const endSel = $("clipEnd");
-  const rawDur = parsed && Number(parsed.duration_sec);
-  // 解析结果没带时长时给 1 小时的兜底选项，避免下拉框为空
-  const dur = Math.round(rawDur > 0 ? rawDur : 3600);
-  const pts = clipPoints(dur, clipStepFor(dur));
-
-  startSel.innerHTML = "";
-  endSel.innerHTML = "";
-  pts.forEach((t, i) => {
-    // 开始时间不能选最后一个点（那样后面没有可下载的内容）
-    if (i < pts.length - 1) {
-      const o = document.createElement("option");
-      o.value = String(t);
-      o.textContent = fmtClock(t) + (t === 0 ? " · 从头" : "");
-      startSel.appendChild(o);
-    }
-    // 结束时间不能是 0:00
-    if (i > 0) {
-      const o = document.createElement("option");
-      o.value = String(t);
-      o.textContent = fmtClock(t) + (i === pts.length - 1 ? " · 到结尾" : "");
-      endSel.appendChild(o);
-    }
-  });
-  startSel.value = "0";
-  endSel.value = String(pts[pts.length - 1]);
+  const dur = clipDuration();
+  setGroupTotal("clipStart", true, 0);
+  setGroupTotal("clipEnd", false, dur);
   refreshClip();
 }
 
-// 读取当前下拉选择，刷新提示文字，并算出 clipRange（null = 完整视频）
-function refreshClip() {
-  const startSel = $("clipStart");
-  const endSel = $("clipEnd");
+// 用户改动某个下拉框后调用：先让这一组按新选的时/分重建级联范围，再统一校验
+function onClipChange(prefix, isStart) {
+  if (!parsed || !$("clipStartH").options.length) return;
+  cascadeGroup(
+    prefix, isStart,
+    Number($(prefix + "H").value),
+    Number($(prefix + "M").value),
+    Number($(prefix + "S").value)
+  );
+  refreshClip(isStart ? "start" : "end");
+}
+
+// 读取六个下拉框，自动修正非法组合，刷新提示并算出 clipRange（null = 完整视频）
+// changed 是用户刚改动的那一组（"start" / "end"），冲突时优先挪另一端
+function refreshClip(changed) {
   const tip = $("clipTip");
   const setTip = (text, cls) => {
     tip.textContent = text;
@@ -822,56 +873,54 @@ function refreshClip() {
   };
 
   // 还没解析出视频时下拉框是空的
-  if (!parsed || !startSel.options.length || !endSel.options.length) {
+  if (!parsed || !$("clipStartH").options.length) {
     clipRange = null;
     setTip("解析视频后可选择片段起止时间", "");
     return { ok: false, range: null };
   }
 
-  const s = Number(startSel.value);
-  const e = Number(endSel.value);
-  const lastEnd = Number(endSel.options[endSel.options.length - 1].value);
+  // 先把两组的级联范围对齐（例如刚改了小时，分钟/秒的可选范围要跟着变）
+  [["clipStart", true], ["clipEnd", false]].forEach(([prefix, isStart]) => {
+    cascadeGroup(
+      prefix, isStart,
+      Number($(prefix + "H").value),
+      Number($(prefix + "M").value),
+      Number($(prefix + "S").value)
+    );
+  });
 
+  const dur = clipDuration();
+  let s = getHms("clipStart");
+  let e = getHms("clipEnd");
+  let adjusted = false;  // 是否触发过自动修正，提示里给用户说清楚
+
+  // 结束必须晚于开始：改开始就往后推结束，改结束就往前拉开始
   if (e <= s) {
-    clipRange = null;
-    setTip("结束时间要晚于开始时间", "bad");
-    return { ok: false, range: null };
+    if (changed === "start") {
+      setGroupTotal("clipEnd", false, Math.min(s + 1, dur));
+      e = getHms("clipEnd");
+      if (e <= s) { setGroupTotal("clipStart", true, Math.max(0, e - 1)); s = getHms("clipStart"); }
+    } else {
+      setGroupTotal("clipStart", true, Math.max(0, e - 1));
+      s = getHms("clipStart");
+      if (e <= s) { setGroupTotal("clipEnd", false, Math.min(s + 1, dur)); e = getHms("clipEnd"); }
+    }
+    adjusted = true;
   }
-  // 开始 0:00 + 结束到结尾 => 不截取，走完整视频下载
-  if (s === 0 && e >= lastEnd) {
+
+  // 开始 00:00:00 + 结束到结尾 => 不截取，按完整视频下载
+  if (s === 0 && e >= dur) {
     clipRange = null;
-    setTip("当前为完整视频（" + fmtClock(0) + " – " + fmtClock(e) + "）", "");
+    setTip("当前为完整视频（" + fmtClock(dur) + "）", "");
     return { ok: true, range: null };
   }
   clipRange = [s, e];
-  setTip("将只下载 " + fmtClock(s) + " – " + fmtClock(e) + "（时长 " + fmtClock(e - s) + "）", "ok");
+  setTip(
+    (adjusted ? "已自动调整到有效范围 · " : "") +
+    "将只下载 " + fmtClock(s) + " – " + fmtClock(e) + "（时长 " + fmtClock(e - s) + "）",
+    "ok"
+  );
   return { ok: true, range: clipRange };
-}
-
-// 改动「开始时间」时：如果结束时间不再晚于开始，自动把结束挪到下一个可选档位
-function onClipStartChange() {
-  const startSel = $("clipStart");
-  const endSel = $("clipEnd");
-  if (!startSel.options.length || !endSel.options.length) return;
-  const s = Number(startSel.value);
-  if (Number(endSel.value) <= s) {
-    const next = [...endSel.options].map(o => Number(o.value)).find(v => v > s);
-    if (next != null) endSel.value = String(next);
-  }
-  refreshClip();
-}
-
-// 改动「结束时间」时：如果结束时间不晚于开始，自动把开始回退到前一个可选档位
-function onClipEndChange() {
-  const startSel = $("clipStart");
-  const endSel = $("clipEnd");
-  if (!startSel.options.length || !endSel.options.length) return;
-  const e = Number(endSel.value);
-  if (Number(startSel.value) >= e) {
-    const prev = [...startSel.options].map(o => Number(o.value)).filter(v => v < e).pop();
-    if (prev != null) startSel.value = String(prev);
-  }
-  refreshClip();
 }
 
 function resetClip() {
@@ -1021,8 +1070,10 @@ $("btnParse").addEventListener("click", doParse);
 $("urlInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") doParse();
 });
-$("clipStart").addEventListener("change", onClipStartChange);
-$("clipEnd").addEventListener("change", onClipEndChange);
+["H", "M", "S"].forEach(k => {
+  $("clipStart" + k).addEventListener("change", () => onClipChange("clipStart", true));
+  $("clipEnd" + k).addEventListener("change", () => onClipChange("clipEnd", false));
+});
 
 $("selAll").addEventListener("click", () => {
   if (!parsed) return;
