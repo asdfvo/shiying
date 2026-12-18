@@ -19,15 +19,15 @@ WORK = bi.WORK
 # 项目根目录 = icon_src/ 的上一级；所有产物都写回项目内，换台机器也能直接重跑
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIZES = [256, 128, 64, 48, 40, 32, 24, 20, 16]
-THEME = dict()  # 默认主题 = V1 定稿（朱砂加深渐变 + 内框 + 颗粒）
+THEME = dict()  # 默认主题 = 松烟墨底 + 朱砂取景框 + 纸白箭头
 
 
 # ---------- 1. 矢量 SVG ----------
 def write_svg():
-    svg = bi.make_svg(theme=THEME, grain=False, compact=False, idsuffix="")
+    svg = bi.make_svg(theme=THEME, compact=False, idsuffix="")
     svg = svg.replace('width="100%" height="100%"', 'width="512" height="512"', 1)
     # 加一行注释说明这是拾影图标
-    svg = '<!-- 拾影 ShiyIng · 朱砂印章图标 -->\n' + svg
+    svg = '<!-- 拾影 ShiYing · 松烟墨底 + 朱砂取景框 + 纸白拾取箭头 -->\n' + svg
     p = os.path.join(BASE, "web", "icon.svg")
     open(p, "w", encoding="utf-8").write(svg)
     print("SVG:", p, len(svg), "bytes")
@@ -38,9 +38,8 @@ def write_svg():
 def render_sizes():
     frames = {}
     for sz in SIZES:
-        compact = sz <= 24          # 小尺寸：无内框、大字
-        grain = sz >= 64            # 颗粒只在大尺寸上开，避免小图显脏
-        svg = bi.make_svg(theme=THEME, grain=grain, compact=compact, idsuffix=f"s{sz}")
+        compact = sz <= 24          # 小尺寸：无取景框、粗箭头
+        svg = bi.make_svg(theme=THEME, compact=compact, idsuffix=f"s{sz}")
         png = os.path.join(WORK, f"final_{sz}.png")
         bi.render(svg, sz, png)
         im = Image.open(png).convert("RGBA")
@@ -106,18 +105,20 @@ def make_preview(frames):
 
     d = ImageDraw.Draw(canvas)
     # 标题
-    f_title = ImageFont.truetype(r"C:\Windows\Fonts\STKAITI.TTF", 46)
+    f_title = ImageFont.truetype(r"C:\Windows\Fonts\msyhbd.ttc", 42)
     f_sub = ImageFont.truetype(r"C:\Windows\Fonts\msyh.ttc", 13)
     f_h = ImageFont.truetype(r"C:\Windows\Fonts\msyhbd.ttc", 19)
     f_b = ImageFont.truetype(r"C:\Windows\Fonts\msyh.ttc", 14)
     f_s = ImageFont.truetype(r"C:\Windows\Fonts\msyh.ttc", 12)
     f_xs = ImageFont.truetype(r"C:\Windows\Fonts\msyh.ttc", 11)
 
-    d.text((78, 46), "拾影", font=f_title, fill=(37, 33, 27))
-    spaced_text(d, (80, 110), "APP ICON  ·  朱砂印章  ·  宣纸刻字", f_sub, (139, 130, 114), spacing=2)
+    spaced_text(d, (78, 44), "拾影", f_title, (37, 33, 27), spacing=8)
+    spaced_text(d, (80, 108), "APP ICON  ·  松烟墨底  ·  朱砂取景  ·  纸白拾取箭头", f_sub, (139, 130, 114), spacing=2)
 
-    # 左侧大图
-    big = frames[256][0].resize((300, 300), Image.LANCZOS)
+    # 左侧大图：用 512 渲染再缩到 300，比直接放大 256 更锐利
+    big_path = os.path.join(WORK, "final_512_preview.png")
+    bi.render(bi.make_svg(theme=THEME, compact=False, idsuffix="preview"), 512, big_path)
+    big = Image.open(big_path).convert("RGBA").resize((300, 300), Image.LANCZOS)
     add_shadow(canvas, big, (78, 168), blur=18, dy=14, alpha=92)
     d = ImageDraw.Draw(canvas)
 
@@ -137,12 +138,12 @@ def make_preview(frames):
     canvas.alpha_composite(icon_d, (502, 351))
     d = ImageDraw.Draw(canvas)
     d.text((618, 368), "华晨宇 - 异类（2025火星演唱会现场版）", font=f_b, fill=(42, 36, 29))
-    d.text((618, 396), "任务卡片上的品牌印章 · 浅色纸面效果", font=f_s, fill=(139, 130, 114))
+    d.text((618, 396), "页面顶栏 / 任务卡片上的品牌图标 · 浅色纸面效果", font=f_s, fill=(139, 130, 114))
 
     # 底部：全尺寸条
     rounded(d, (470, 488, 1162, 700), 18, fill=(253, 248, 239), outline=(228, 217, 200), width=1)
     d.text((496, 504), "多尺寸自适应", font=f_b, fill=(66, 56, 44))
-    d.text((496, 530), "ICO 内含 9 档；32px 以下自动切为「无内框 · 大字」紧凑版", font=f_xs, fill=(139, 130, 114))
+    d.text((496, 530), "ICO 内含 9 档；24px 以下自动切为「无取景框 · 粗箭头」紧凑版", font=f_xs, fill=(139, 130, 114))
 
     row = [96, 64, 48, 40, 32, 24, 20, 16]
     gap = 34
@@ -159,10 +160,10 @@ def make_preview(frames):
     # 左下角说明
     d.text((80, 512), "设计要素", font=f_b, fill=(66, 56, 44))
     notes = [
-        ("底", "朱砂渐层：左上受光 #D25C38 → 右下沉墨 #7E2817"),
-        ("字", "楷体「拾」略加墨（约 1% 描边），刀刻感且小尺寸不糊"),
-        ("框", "内嵌宣纸白细边线 + 1px 高光轮廓，32px 以下隐藏"),
-        ("印", "字下 5px 压印暗影，有厚度感；底部压暗让图标「坐」在桌面上"),
+        ("底", "松烟墨底：#3B352D → #13110E 斜渐变，左上暖光提亮，底部压暗"),
+        ("框", "朱砂渐变取景框 #FF8A5C → #D23F20，四角圆头 L 形，寓意取景拾取"),
+        ("箭", "中央纸白向下箭头，指向本地——从画面里把视频「拾」下来"),
+        ("小", "24px 及以下隐藏取景框、箭头加粗到 78，16px 仍一眼可辨"),
     ]
     ny = 546
     for k, v in notes:

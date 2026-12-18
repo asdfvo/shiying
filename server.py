@@ -941,7 +941,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send(500, "missing web/index.html", "text/plain; charset=utf-8")
             return
 
-        # 矢量图标（页面顶栏的印章 + 浏览器标签页图标）
+        # 矢量图标（页面顶栏品牌图标 + 浏览器标签页图标）
         if path == "/icon.svg":
             try:
                 with open(WEB_ICON, "rb") as f:

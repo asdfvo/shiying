@@ -1,19 +1,27 @@
-<!-- 拾影 ShiyIng · 朱砂印章图标 -->
+<!-- 拾影 ShiYing · 松烟墨底 + 朱砂取景框 + 纸白拾取箭头 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <linearGradient id="bg" x1="0.10" y1="0.02" x2="0.88" y2="0.98">
-      <stop offset="0" stop-color="#D25C38"/>
-      <stop offset="0.46" stop-color="#AD3F26"/>
-      <stop offset="1" stop-color="#7E2817"/>
+    <linearGradient id="bg" x1="0.12" y1="0.02" x2="0.88" y2="0.98">
+      <stop offset="0" stop-color="#3B352D"/>
+      <stop offset="0.5" stop-color="#24201B"/>
+      <stop offset="1" stop-color="#13110E"/>
     </linearGradient>
-    <radialGradient id="sheen" cx="0.26" cy="0.14" r="0.8">
-      <stop offset="0" stop-color="#FFD3B5" stop-opacity="0.3"/>
-      <stop offset="0.5" stop-color="#FFD3B5" stop-opacity="0.051"/>
-      <stop offset="1" stop-color="#FFD3B5" stop-opacity="0"/>
+    <radialGradient id="sheen" cx="0.26" cy="0.12" r="0.85">
+      <stop offset="0" stop-color="#FFC79E" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#FFC79E" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="shade" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0.5" stop-color="#4A1208" stop-opacity="0"/>
-      <stop offset="1" stop-color="#4A1208" stop-opacity="0.38"/>
+    <linearGradient id="shade" x1="0" y1="0.45" x2="0" y2="1">
+      <stop offset="0" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="fg" x1="0.15" y1="0.1" x2="0.85" y2="0.95">
+      <stop offset="0" stop-color="#FF8A5C"/>
+      <stop offset="0.55" stop-color="#E5502B"/>
+      <stop offset="1" stop-color="#D23F20"/>
+    </linearGradient>
+    <linearGradient id="arrow" x1="0.2" y1="0.05" x2="0.8" y2="0.95">
+      <stop offset="0" stop-color="#FFF8EC"/>
+      <stop offset="1" stop-color="#F6E7D2"/>
     </linearGradient>
     <clipPath id="clip"><rect x="10" y="10" width="492" height="492" rx="114"/></clipPath>
   </defs>
@@ -21,10 +29,16 @@
     <rect x="10" y="10" width="492" height="492" fill="url(#bg)"/>
     <rect x="10" y="10" width="492" height="492" fill="url(#sheen)"/>
     <rect x="10" y="10" width="492" height="492" fill="url(#shade)"/>
-    
   </g>
-  <rect x="12.5" y="12.5" width="487" height="487" rx="112" fill="none" stroke="#FFE7D0" stroke-opacity="0.24" stroke-width="2.4"/>
-  <rect x="56" y="56" width="400" height="400" rx="80" fill="none" stroke="#FBF1E2" stroke-opacity="0.4" stroke-width="3.2"/>
-  <text x="256" y="359.6" text-anchor="middle" font-family="STKaiti, KaiTi, 楷体" font-size="270" fill="#5E1D0E" fill-opacity="0.45" stroke="#5E1D0E" stroke-opacity="0.45" stroke-width="6.2">拾</text>
-  <text x="256" y="354.6" text-anchor="middle" font-family="STKaiti, KaiTi, 楷体" font-size="270" fill="#FBF1E2" stroke="#FBF1E2" stroke-width="5.0">拾</text>
+  <rect x="12.5" y="12.5" width="487" height="487" rx="112" fill="none" stroke="#FFE7D0" stroke-opacity="0.12" stroke-width="2.6"/>
+  <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+    <feDropShadow dx="0" dy="7" stdDeviation="7" flood-color="#000000" flood-opacity="0.4"/>
+  </filter>
+  <g fill="none" stroke="url(#fg)" stroke-width="34" stroke-linecap="round" stroke-linejoin="round" filter="url(#soft)">
+    <path d="M 133.0 221.0 V 163.0 Q 133.0 133.0 163.0 133.0 H 221.0 M 291.0 133.0 H 349.0 Q 379.0 133.0 379.0 163.0 V 221.0 M 379.0 291.0 V 349.0 Q 379.0 379.0 349.0 379.0 H 291.0 M 221.0 379.0 H 163.0 Q 133.0 379.0 133.0 349.0 V 291.0"/>
+  </g>
+  <g fill="none" stroke="url(#arrow)" stroke-width="34" stroke-linecap="round" stroke-linejoin="round" filter="url(#soft)">
+    <path d="M 256 184 V 320"/>
+    <path d="M 200 268 L 256 324 L 312 268"/>
+  </g>
 </svg>
